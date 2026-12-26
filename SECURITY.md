@@ -1,5 +1,5 @@
 > **WARNING — DEPRECATED: stand by for new revision.**
-> This document describes a superseded revision of BLINCS and is being replaced by the new revision.
+> BLINCS is undergoing a specification revision; see [servil-software-factory/blincs-paper#162](https://github.com/servil-software-factory/blincs-paper/issues/162) (starting at the [Option 3 decision update](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8016152182) and [Design X lock](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8018365011)) for the latest design definition and discussion.
 
 # Security
 

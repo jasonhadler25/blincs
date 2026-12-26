@@ -1,5 +1,5 @@
 > **WARNING — DEPRECATED: stand by for new revision.**
-> This branch implements a superseded revision of BLINCS (Option 3 + Design X) and is being replaced by the new revision. Do not deploy or build against this revision.
+> BLINCS is undergoing a specification revision; do not deploy or build against this pre-1.0 branch until the new revision is finalized and published. See [servil-software-factory/blincs-paper#162](https://github.com/servil-software-factory/blincs-paper/issues/162) (starting at the [Option 3 decision update](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8016152182) and [Design X lock](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8018365011)) for the latest design definition and discussion.
 
 # BLINCS (`blincs` & `blincs-verify`)
 
