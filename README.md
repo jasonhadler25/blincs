@@ -71,6 +71,7 @@ The `quorum` module provides generic weighted-threshold verification (`Threshold
 ## Documentation
 
 - [Current BLINCS Definition (`blincs-paper#162`)](https://github.com/servil-software-factory/blincs-paper/issues/162) — Option 3 + Design X specification thread ([`BLINCS_SPEC.pdf` on `main`](https://github.com/servil-software-factory/blincs-paper/blob/main/BLINCS_SPEC.pdf) and the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) describe the deprecated earlier revision)
+- [`reference/blincs.py`](reference/blincs.py) & [`test_vectors/README.md`](test_vectors/README.md) — executable Option 3 + Design X reference oracle and KATs
 - [Live Benchmarks (`bench-sigs`)](https://servil-software-factory.github.io/bench-sigs/) — multi-host timings and Cortex-M footprint
 - [`SECURITY.md`](SECURITY.md) — Rust operator obligations and timing contracts
 - [`QUALITY.md`](QUALITY.md) — verification layers and planted-fault controls
