@@ -1,5 +1,4 @@
-> **WARNING — DEPRECATED: stand by for new revision.**
-> BLINCS is undergoing a specification revision; see [servil-software-factory/blincs-paper#162](https://github.com/servil-software-factory/blincs-paper/issues/162) (starting at the [Option 3 decision update](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8016152182) and [Design X lock](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8018365011)) for the latest design definition and discussion.
+> **Specification status:** [`BLINCS_SPEC.pdf` on `blincs-paper` `main`](https://github.com/servil-software-factory/blincs-paper/blob/main/BLINCS_SPEC.pdf) is **deprecated** (older `48 B` VK / `6,656 B` signature revision). The **current BLINCS definition** implemented here (**Option 3 + Design X**) is in [**`servil-software-factory/blincs-paper#162`**](https://github.com/servil-software-factory/blincs-paper/issues/162) (starting at the [Option 3 decision update](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8016152182) and [Design X lock](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8018365011)).
 
 # Security
 
@@ -9,7 +8,7 @@ Report suspected security vulnerabilities privately through GitHub's private vul
 
 ## Operator obligations
 
-Callers and operators must uphold the following boundaries (protocol definitions and conformance test vectors live in the [BLINCS Specification](https://servil-software-factory.github.io/blincs-paper/BLINCS_SPEC.pdf)):
+Callers and operators must uphold the following boundaries (current Option 3 + Design X definition lives in [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162), with conformance oracle [`reference/blincs.py`](reference/blincs.py) and vectors in [`test_vectors/`](test_vectors/README.md); [`BLINCS_SPEC.pdf` on `main`](https://github.com/servil-software-factory/blincs-paper/blob/main/BLINCS_SPEC.pdf) is deprecated):
 
 - **Authenticate the verifying key (`VerifyingKey`):** verify against an expected `VerifyingKey` (24 bytes / 39-char lowercase Base32) obtained from a pinned configuration or authenticated channel.
 - **Per-key signing budget (`10^9` signatures per key):** keep aggregate signing across all copies, replicas, and retries of a canonical Volatile `[10, 10, 14]` key within one billion signatures (`blincs` is stateless and leaves lifetime enforcement to operators, e.g., via aggregate signing rate × key lifespan). Modeled FORS occupancy degrades gradually past the budget.

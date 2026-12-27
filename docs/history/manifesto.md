@@ -1,6 +1,6 @@
 # BLINCS manifesto (original strategy note)
 
-*Historical note: the original rationale and strategy note from the repository's owner that set the goals for BLINCS. Preserved here as historical context; for the current normative specification see [`BLINCS_SPEC.pdf`](https://servil-software-factory.github.io/blincs-paper/BLINCS_SPEC.pdf), and for the current design rationale see [`SLINCS_DESIGN_AND_MOTIVATION.pdf`](https://servil-software-factory.github.io/blincs-paper/SLINCS_DESIGN_AND_MOTIVATION.pdf).*
+*Historical note: the original rationale and strategy note from the repository's owner that set the goals for BLINCS. Preserved here as historical context. Note that [`BLINCS_SPEC.pdf` on `blincs-paper` `main`](https://github.com/servil-software-factory/blincs-paper/blob/main/BLINCS_SPEC.pdf) and [`SLINCS_DESIGN_AND_MOTIVATION.pdf`](https://github.com/servil-software-factory/blincs-paper/blob/main/SLINCS_DESIGN_AND_MOTIVATION.pdf) describe a deprecated earlier revision; the current BLINCS definition (Option 3 + Design X) is in [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162).*
 
 ## Why hash-based?
 
