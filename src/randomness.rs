@@ -470,3 +470,54 @@ impl Randomness {
         st.keygen_key = *convenience::hash_with(Mode::Keyed(&st.keygen_key), &input).as_bytes();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_reparse_attribute_rejected_and_normal_accepted() {
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        assert!(windows_file_attrs_reject_reparse(FILE_ATTRIBUTE_NORMAL).is_ok());
+        assert!(windows_file_attrs_reject_reparse(0).is_ok());
+        let err = windows_file_attrs_reject_reparse(FILE_ATTRIBUTE_REPARSE_POINT).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let combined = windows_file_attrs_reject_reparse(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_REPARSE_POINT).unwrap_err();
+        assert_eq!(combined.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_exact_seed_enforces_exact_32_bytes_across_short_reads_and_eintr() {
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            steps: usize,
+        }
+        impl Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.steps += 1;
+                if self.steps % 2 == 1 && self.pos < self.data.len() {
+                    return Err(io::Error::new(ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                let rem = &self.data[self.pos..];
+                if rem.is_empty() {
+                    return Ok(0);
+                }
+                let take = rem.len().min(buf.len()).min(7);
+                buf[..take].copy_from_slice(&rem[..take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let seed = [0xA5u8; SEED_FILE_LEN];
+        let mut r32 = ChunkedReader { data: &seed, pos: 0, steps: 0 };
+        assert_eq!(read_exact_seed(&mut r32).unwrap(), seed);
+
+        for bad in [&[][..], &[0x11u8; SEED_FILE_LEN - 1][..], &[0x22u8; SEED_FILE_LEN + 1][..]] {
+            let mut r = ChunkedReader { data: bad, pos: 0, steps: 0 };
+            assert_eq!(read_exact_seed(&mut r).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+    }
+}

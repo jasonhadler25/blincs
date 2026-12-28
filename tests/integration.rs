@@ -112,6 +112,14 @@ fn compact_signing_key_matches_host_signing_key_bit_for_bit_on_volatile_10_10_14
             "corrupted compact cache slot {slot} must fail from_seed_and_cache upfront"
         );
     }
+    // Valid self-consistent cache paired with a mismatched VerifyingKey must fail the H_VK check.
+    let mut wrong_vk_bytes = *compact.verifying_key().as_bytes();
+    wrong_vk_bytes[0] ^= 0x01;
+    assert_eq!(
+        CompactSigningKey::from_seed_and_cache(&kv.seed, VerifyingKey::from_bytes(wrong_vk_bytes), &cache).err(),
+        Some(InvalidCompactCache),
+        "mismatched VerifyingKey must fail from_seed_and_cache"
+    );
 
     let mut sig_compact = [0u8; VOLATILE_SIG_LEN];
     restored.sign_into(&kv.opt_rand, &kv.ctx, &kv.msg, &mut sig_compact);
@@ -200,4 +208,139 @@ fn host_randomness_sign_streaming_and_quorum_end_to_end() {
 
     // Tampered message rejected cleanly
     assert_eq!(signers[0].verifying_key().verify(ctx, b"wrong", sigs[0].as_bytes()), Err(VerifyError::InvalidSignature));
+}
+
+#[test]
+fn randomness_state_file_security_guards_and_rotation() {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir_path = std::env::temp_dir().join(format!("blincs-rand-guard-{}-{nonce}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir_path).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(&dir_path).unwrap();
+    let dir = CleanupDir(dir_path);
+
+    // 1. Randomness::create writes an exact 32-byte private file and refuses to overwrite existing files.
+    let salt = dir.0.join("blincs.salt");
+    Randomness::create(&salt).unwrap();
+    let initial = fs::read(&salt).unwrap();
+    assert_eq!(initial.len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&salt).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let dup = Randomness::create(&salt).unwrap_err();
+    assert_eq!(dup.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&salt).unwrap(), initial, "failed create must not overwrite existing salt");
+
+    // 2. Randomness::initialize rotates the 32-byte state file and preserves 0600 permissions.
+    let _rng = Randomness::initialize(&salt).unwrap();
+    let rotated = fs::read(&salt).unwrap();
+    assert_eq!(rotated.len(), 32);
+    assert_ne!(rotated, initial, "initialize must rotate persisted seed file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&salt).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // 3. Reject wrong-length state files (empty, truncated 31 B, and oversized 33 B).
+    for (name, bytes) in [("empty.salt", vec![]), ("short.salt", vec![0x11u8; 31]), ("long.salt", vec![0x22u8; 33])] {
+        let p = dir.0.join(name);
+        fs::write(&p, &bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let msg = format!("state file {name} ({} B) must be rejected", bytes.len());
+        let err = Randomness::initialize(&p).expect_err(&msg);
+        assert_eq!(err.kind(), ErrorKind::InvalidData, "{msg}");
+    }
+
+    // 4. Reject a directory (non-regular file).
+    let subdir = dir.0.join("dir.salt");
+    fs::create_dir(&subdir).unwrap();
+    let dir_err = Randomness::initialize(&subdir).unwrap_err();
+    #[cfg(unix)]
+    assert_eq!(dir_err.kind(), ErrorKind::InvalidInput);
+    #[cfg(not(unix))]
+    let _ = dir_err;
+
+    // 5. Unix-specific file-security guards: O_NOFOLLOW symlinks, extra hard links, group/world perms, and FIFOs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::Command;
+
+        // Dangling symlink must fail Randomness::create without creating target.
+        let dangling_target = dir.0.join("never-created.salt");
+        let dangling_link = dir.0.join("dangling.salt");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        assert_eq!(Randomness::create(&dangling_link).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert!(!dangling_target.exists(), "create must not follow dangling symlink");
+
+        // Symlink to a valid 32-byte 0600 file must be rejected via O_NOFOLLOW without altering target.
+        let link = dir.0.join("link.salt");
+        symlink(&salt, &link).unwrap();
+        let before_link_err = fs::read(&salt).unwrap();
+        let link_err = Randomness::initialize(&link).expect_err("symlink must be rejected via O_NOFOLLOW");
+        assert_eq!(link_err.kind(), ErrorKind::InvalidInput, "symlink must be rejected via O_NOFOLLOW");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&salt).unwrap(), before_link_err);
+        fs::remove_file(&link).unwrap();
+
+        // Extra hard link (st_nlink == 2) must fail closed with PermissionDenied.
+        let alias = dir.0.join("hardlink.salt");
+        fs::hard_link(&salt, &alias).unwrap();
+        let hl_err = Randomness::initialize(&salt).expect_err("extra hard link must be rejected");
+        assert_eq!(hl_err.kind(), ErrorKind::PermissionDenied, "extra hard link must be rejected");
+        fs::remove_file(&alias).unwrap();
+
+        // Any group or world permission bit must fail closed with PermissionDenied.
+        for bad_mode in [0o640u32, 0o604, 0o644, 0o620, 0o602, 0o610, 0o601] {
+            fs::set_permissions(&salt, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let msg = format!("mode {bad_mode:04o} must be rejected");
+            let mode_err = Randomness::initialize(&salt).expect_err(&msg);
+            assert_eq!(mode_err.kind(), ErrorKind::PermissionDenied, "{msg}");
+        }
+        fs::set_permissions(&salt, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Non-regular FIFO must be rejected with InvalidInput without blocking.
+        let fifo = dir.0.join("pipe.salt");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo available on Unix");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_for_thread = fifo.clone();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(Randomness::initialize(&fifo_for_thread).map_err(|e| e.kind()));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(res) => {
+                reader.join().expect("FIFO reader thread panicked");
+                assert_eq!(res.unwrap_err(), ErrorKind::InvalidInput);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("Randomness::initialize blocked on writer-less FIFO (O_NONBLOCK regression)");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("FIFO reader thread exited without returning a result");
+            }
+        }
+    }
 }

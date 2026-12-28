@@ -233,8 +233,8 @@ fn quorum_thresholds_exact_u128_and_dual_short_circuit() {
         let subs_dup =
             [IndexedSignature::new(0, &kv.sig), IndexedSignature::new(0, &kv.sig), IndexedSignature::new(99, &kv.sig), IndexedSignature::new(1, &[0u8; 10])];
         let out = verify_quorum(&keys, &subs_dup, &kv.ctx, &kv.msg, Threshold::StrictTwoThirds).unwrap();
-        assert!(!out.accepted);
-        assert_eq!(out.rejected_prescreen, 3);
+        assert!(!out.accepted, "duplicate signer must be rejected upfront");
+        assert_eq!(out.rejected_prescreen, 3, "duplicate signer must be rejected upfront");
         assert_eq!(out.verified_valid, 0, "remaining weight 50 <= 66.67 must short-circuit BEFORE hashing!");
         assert_eq!(out.skipped_short_circuit, 1);
 
@@ -279,13 +279,13 @@ fn quorum_thresholds_exact_u128_and_dual_short_circuit() {
     let dup_malformed_first = [IndexedSignature::new(0, &[0u8; 4]), IndexedSignature::new(0, &kv.sig), IndexedSignature::new(1, &kv.sig)];
     let mut seen3 = [false; 3];
     let out_na = verify_quorum_no_alloc(&k3, &dup_malformed_first, &kv.ctx, &kv.msg, Threshold::AtLeastTwoThirds, &mut seen3).unwrap();
-    assert!(!out_na.accepted);
-    assert_eq!(out_na.rejected_prescreen, 2);
+    assert!(!out_na.accepted, "duplicate signer must be rejected upfront");
+    assert_eq!(out_na.rejected_prescreen, 2, "duplicate signer must be rejected upfront");
     #[cfg(feature = "std")]
     {
         let out_std = verify_quorum(&k3, &dup_malformed_first, &kv.ctx, &kv.msg, Threshold::AtLeastTwoThirds).unwrap();
-        assert!(!out_std.accepted);
-        assert_eq!(out_std.rejected_prescreen, 2);
+        assert!(!out_std.accepted, "duplicate signer must be rejected upfront");
+        assert_eq!(out_std.rejected_prescreen, 2, "duplicate signer must be rejected upfront");
     }
 
     // verify_batch across 20 valid sigs + 1 tampered sig + malformed header beyond chunk 0 + overlong ctx
@@ -298,6 +298,12 @@ fn quorum_thresholds_exact_u128_and_dual_short_circuit() {
     let mut bad_hdr_tail = batch20;
     bad_hdr_tail[19].1 = &[0u8; 4];
     assert_eq!(verify_batch(&bad_hdr_tail, &kv.ctx, &kv.msg), Err(VerifyError::InvalidHeader));
+    // Upfront header prescreen reports InvalidHeader for a trailing malformed header before earlier invalid signatures.
+    assert_eq!(
+        verify_batch(&[(good_vk, bad_sig.as_slice()), (good_vk, &[0u8; 4])], &kv.ctx, &kv.msg),
+        Err(VerifyError::InvalidHeader),
+        "verify_batch must report InvalidHeader before InvalidSignature"
+    );
 }
 
 #[test]

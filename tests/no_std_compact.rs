@@ -21,6 +21,9 @@ fn no_std_compact_signing_key_roundtrip() {
     let mut bad_leaf = cache;
     bad_leaf[128 * 16] ^= 0x01;
     assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, vk, &bad_leaf).err(), Some(InvalidCompactCache));
+    let mut wrong_vk_bytes = *vk.as_bytes();
+    wrong_vk_bytes[0] ^= 0x01;
+    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, VerifyingKey::from_bytes(wrong_vk_bytes), &cache).err(), Some(InvalidCompactCache));
 
     let mut sig = [0u8; VOLATILE_SIG_LEN];
     restored.sign_into(&opt_rand, ctx, msg, &mut sig);
