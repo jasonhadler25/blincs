@@ -349,7 +349,7 @@ fn randomness_state_file_security_guards_and_rotation() {
 fn signature_feature_is_opt_in() {
     // Gate key for cargo causal, which runs default features and needs a red base in `api` mode; update it with the manifest.
     let manifest = include_str!("../Cargo.toml");
-    assert!(manifest.lines().any(|line| line == r#"signature = ["dep:signature"]"#));
+    assert!(manifest.lines().any(|line| line == r#"signature = ["std", "dep:signature"]"#));
     assert!(manifest.lines().any(|line| line == r#"default = ["std"]"#));
     assert!(manifest.lines().any(|line| line == r#"std = ["blincs-verify/std"]"#));
 }

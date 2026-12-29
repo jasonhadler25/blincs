@@ -58,7 +58,7 @@ def main():
     # 5. Verify local host `Randomness` ratchet context strings are distinct and non-empty.
     rand_rs = (ROOT / "src/randomness.rs").read_text(encoding="utf-8")
     rand_ctxs = re.findall(r'(?m)^const (CTX_[A-Z_]+):\s*&str\s*=\s*"([^"]+)";', rand_rs)
-    expected_rand_ctxs = {"CTX_MIX", "CTX_NEXT_SEED", "CTX_RUN_KEY", "CTX_KEYGEN_KEY"}
+    expected_rand_ctxs = {"CTX_MIX", "CTX_NEXT_SEED", "CTX_RUN_KEY"}
     found_names = {name for name, _ in rand_ctxs}
     if found_names != expected_rand_ctxs:
         sys.exit(f"FAIL: randomness.rs context set {found_names} != expected {expected_rand_ctxs}")

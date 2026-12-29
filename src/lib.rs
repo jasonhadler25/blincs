@@ -70,7 +70,6 @@
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![deny(unsafe_code)]
 
 mod compact;
 mod content;
@@ -166,8 +165,8 @@ mod host {
     use super::{Randomness, SEED_LEN, SignError, VK_LEN, VOLATILE_SIG_LEN, VerifyError, VerifyingKey, assemble_and_verify_sig, parse_and_validate_header};
     use crate::content::{prepare_sign_slice, prepare_sign_stream};
     use crate::few_time::fors_sign_host;
-    use crate::one_time::{TopCache, build_top_cache, sign_hypertree_host};
-    use crate::params::{FORS_SECTION_LEN, SALT_LEN, SecretKey, Shape, compute_vk, ensure_init};
+    use crate::one_time::{HostScratch, TopCache, build_top_cache, sign_hypertree_host};
+    use crate::params::{FORS_SECTION_LEN, SALT_LEN, SecretKey, Shape, compute_vk};
     use core::fmt;
 
     /// A heap-owned canonical Volatile `[10, 10, 14]` BLINCS wire signature (`5,972` B).
@@ -268,13 +267,12 @@ mod host {
     impl SigningKey {
         /// Generate a fresh canonical Volatile `[10, 10, 14]` signing key from `randomness`.
         pub fn generate(randomness: &Randomness) -> Self {
-            let seed = randomness.draw_for_keygen();
+            let seed = randomness.draw();
             Self::from_seed(&seed)
         }
 
         /// Deterministically derive a canonical Volatile `[10, 10, 14]` keypair from `master_seed`.
         pub fn from_seed(master_seed: &[u8; SEED_LEN]) -> Self {
-            ensure_init();
             let sk = SecretKey::derive(*master_seed);
             let top_cache = build_top_cache(&sk);
             let root = top_cache.root();
@@ -299,9 +297,9 @@ mod host {
         /// Panics if `ctx.len() > MAX_CTX_LEN` (`255`).
         pub fn sign(&self, randomness: &Randomness, ctx: &[u8], message: &[u8]) -> Signature {
             let opt_rand = randomness.draw();
-            let (r, d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, &opt_rand, ctx, message);
-            randomness.mix_entropy(&d_msg);
-            self.assemble_and_verify(&r, &x)
+            let prep = prepare_sign_slice(&self.sk, &self.vk, &opt_rand, ctx, message);
+            randomness.mix_entropy(&prep.d_msg);
+            self.assemble_and_verify(&prep.r, &prep.x)
         }
 
         /// Two-pass streaming sign over `(ctx, feed)` with fresh hedged randomness from `randomness`.
@@ -314,24 +312,26 @@ mod host {
             feed: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
         ) -> Result<Signature, SignError<E>> {
             let opt_rand = randomness.draw();
-            let (r, d_msg, x) = prepare_sign_stream(&self.sk, &self.vk, &opt_rand, ctx, feed)?;
-            randomness.mix_entropy(&d_msg);
-            Ok(self.assemble_and_verify(&r, &x))
+            let prep = prepare_sign_stream(&self.sk, &self.vk, &opt_rand, ctx, feed)?;
+            randomness.mix_entropy(&prep.d_msg);
+            Ok(self.assemble_and_verify(&prep.r, &prep.x))
         }
 
         /// Deterministic KAT-only signing helper with explicit `opt_rand` (do NOT use in production).
         #[doc(hidden)]
         pub fn sign_deterministic_kat(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Signature {
-            let (r, _d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
-            self.assemble_and_verify(&r, &x)
+            let prep = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
+            self.assemble_and_verify(&prep.r, &prep.x)
         }
 
         fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32]) -> Signature {
             let mut out: Box<[u8; VOLATILE_SIG_LEN]> = vec![0u8; VOLATILE_SIG_LEN].into_boxed_slice().try_into().expect("fixed length");
-            assemble_and_verify_sig(&self.sk, &self.vk, r, x, &mut out, |fors_idx, j, body| {
-                let (fors_out, ht_out) = body.split_at_mut(FORS_SECTION_LEN);
-                let fors_root = fors_sign_host(&self.sk, j, fors_idx, fors_out);
-                sign_hypertree_host(&self.sk, &self.top_cache, j, fors_root, ht_out);
+            HostScratch::with(|sc| {
+                assemble_and_verify_sig(&self.sk, &self.vk, r, x, &mut out, |fors_idx, j, body| {
+                    let (fors_out, ht_out) = body.split_at_mut(FORS_SECTION_LEN);
+                    let fors_root = fors_sign_host(sc, &self.sk, j, fors_idx, fors_out);
+                    sign_hypertree_host(sc, &self.sk, &self.top_cache, j, fors_root, ht_out);
+                });
             });
             Signature(out)
         }

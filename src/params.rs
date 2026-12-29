@@ -6,14 +6,13 @@ use blake3_servil_core::throughput::Compressor;
 
 #[cfg(feature = "glitch-hardening")]
 pub(crate) use blincs_verify::__internal::ct_eq_slice;
-#[cfg(feature = "std")]
-pub(crate) use blincs_verify::__internal::t_wots_fold;
 pub(crate) use blincs_verify::__internal::{
-    BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, KEY_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, WOTS_LAYER_LEN,
-    WOTS_LEN, WOTS_STEPS, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice,
-    parse_and_validate_header, parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf, verify_core_from_x,
-    wots_mt_unrank,
+    BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, KEY_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, WOTS_LAYER_LEN, WOTS_LEN,
+    WOTS_STEPS, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice, parse_and_validate_header,
+    parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf, verify_core_from_x, wots_mt_unrank,
 };
+#[cfg(feature = "std")]
+pub(crate) use blincs_verify::__internal::{FORS_T, t_wots_fold};
 pub(crate) use blincs_verify::{MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN};
 
 /// Byte length of a BLINCS Option 3 master secret seed (`32` bytes).
@@ -43,6 +42,7 @@ pub(crate) fn fail_stop() -> ! {
 pub(crate) const VOL_H0: usize = Shape::VOLATILE_10_10_14.height(0) as usize;
 pub(crate) const VOL_H1: usize = Shape::VOLATILE_10_10_14.height(1) as usize;
 pub(crate) const VOL_H2: usize = Shape::VOLATILE_10_10_14.height(2) as usize;
+#[cfg(feature = "std")]
 pub(crate) const VOL_L2_LEAVES: usize = 1 << VOL_H2;
 
 /// Embedded `CompactSigningKey` L2 upper binary-heap cache (`h = 7..=14`, 1-based slots `1..256`, `4 KiB`).
@@ -51,6 +51,28 @@ pub(crate) const COMPACT_CACHE_SUB_LEAVES: usize = 1 << COMPACT_CACHE_MIN_H;
 pub(crate) const COMPACT_CACHE_SLOTS: usize = 1 << (VOL_H2 - COMPACT_CACHE_MIN_H + 1);
 /// Byte length of [`crate::CompactSigningKey`]'s indexed top-layer Merkle cache (`4,096` B).
 pub const COMPACT_CACHE_LEN: usize = COMPACT_CACHE_SLOTS * N;
+
+/// Canonical Volatile `[10, 10, 14]` hypertree coordinates unpacked from selector index `j`.
+#[derive(Clone, Copy)]
+pub(crate) struct HtCoords {
+    pub(crate) leaf0: usize,
+    pub(crate) tree0: u64,
+    pub(crate) leaf1: usize,
+    pub(crate) tree1: u64,
+    pub(crate) leaf2: usize,
+}
+
+impl HtCoords {
+    #[inline]
+    pub(crate) const fn from_j(j: u64) -> Self {
+        let leaf0 = (j & ((1u64 << VOL_H0) - 1)) as usize;
+        let tree0 = j >> VOL_H0;
+        let leaf1 = (tree0 & ((1u64 << VOL_H1) - 1)) as usize;
+        let tree1 = tree0 >> VOL_H1;
+        let leaf2 = tree1 as usize;
+        Self { leaf0, tree0, leaf1, tree1, leaf2 }
+    }
+}
 
 /// Map a layer node `(h, u)` (`h in 0..=hl`, `u < 2^(hl - h)`) to its canonical 1-based binary-heap
 /// slot `2^(hl - h) + u` (`1` = root at `h = hl, u = 0`).
@@ -105,44 +127,14 @@ impl SecretKey {
     }
 
     #[inline]
+    pub(crate) fn prf_on_core(&self) -> Compressor {
+        Compressor::new(Mode::Keyed(&self.sk_prf)).on_this_core()
+    }
+
+    #[inline]
     fn sk_tree_hasher(&self, bulk: bool) -> Compressor {
         let th = Compressor::new(Mode::Keyed(&self.sk_tree));
         if bulk { th } else { th.on_this_core() }
-    }
-
-    /// Derive `R` via 3-call `Hedged-1-NMAC` (`HPRF`) over `(ctx, message)` using `opt_rand`.
-    /// `K_in = thash(sk_prf, opt_rand, 0x3:0, 32)`
-    /// `D_salt = B3Keyed(K_in, zeros(8) || ctxFrame(ctx, message))`
-    /// `R = thash(sk_prf, D_salt || opt_rand, 0x2:0, 32)`
-    pub(crate) fn derive_salt_slice(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> [u8; SALT_LEN] {
-        assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
-        let prf_th = Compressor::new(Mode::Keyed(&self.sk_prf)).on_this_core();
-        let k_in = *prf_th.compress_at(opt_rand, T_H_SALT_IN).as_bytes();
-        let d_salt = hash_framed_slice::<8>(&k_in, ctx, message);
-        self.finalize_salt_from_d_salt(&prf_th, &d_salt, opt_rand)
-    }
-
-    /// Derive `K_in = thash(sk_prf, opt_rand, 0x3:0, 32)` for streaming 2-pass `HPRF`.
-    #[inline]
-    pub(crate) fn derive_k_in(&self, opt_rand: &[u8; SALT_LEN]) -> [u8; KEY_LEN] {
-        let prf_th = Compressor::new(Mode::Keyed(&self.sk_prf)).on_this_core();
-        *prf_th.compress_at(opt_rand, T_H_SALT_IN).as_bytes()
-    }
-
-    /// Finalize `R = thash(sk_prf, D_salt || opt_rand, 0x2:0, 32)`.
-    #[inline]
-    pub(crate) fn finalize_salt_from_d_salt(&self, prf_th: &Compressor, d_salt: &[u8; 32], opt_rand: &[u8; SALT_LEN]) -> [u8; SALT_LEN] {
-        let mut blk64 = [0u8; 64];
-        blk64[0..32].copy_from_slice(d_salt);
-        blk64[32..64].copy_from_slice(opt_rand);
-        *prf_th.compress_at(&blk64, T_H_SALT_OUT).as_bytes()
-    }
-
-    /// Finalize `R` from `(d_salt, opt_rand)` creating an on-core `sk_prf` hasher.
-    #[inline]
-    pub(crate) fn finalize_salt(&self, d_salt: &[u8; 32], opt_rand: &[u8; SALT_LEN]) -> [u8; SALT_LEN] {
-        let prf_th = Compressor::new(Mode::Keyed(&self.sk_prf)).on_this_core();
-        self.finalize_salt_from_d_salt(&prf_th, d_salt, opt_rand)
     }
 
     /// Generate `out.len()` consecutive 16-byte FORS leaf secrets (`out.len()` even)

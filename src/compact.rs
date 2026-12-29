@@ -8,9 +8,8 @@ use crate::content::{prepare_sign_slice, prepare_sign_stream};
 use crate::few_time::fors_sign_compact;
 use crate::one_time::{wots_pk_single, wots_sign_capture_single};
 use crate::params::{
-    COMPACT_CACHE_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_SLOTS, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, N, SALT_LEN, SEED_LEN, SecretKey, Shape,
-    VERIFYING_KEY_LEN, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compress_at_16, compute_vk, ct_eq, ensure_init, fail_stop,
-    heap_slot, t_ht_node,
+    COMPACT_CACHE_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_SLOTS, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, HtCoords, N, SALT_LEN, SEED_LEN, SecretKey, Shape,
+    VERIFYING_KEY_LEN, VOL_H0, VOL_H1, VOL_H2, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compress_at_16, compute_vk, ct_eq, fail_stop, heap_slot, t_ht_node,
 };
 use crate::{SignError, VerifyingKey, assemble_and_verify_sig};
 use blake3_servil_core::throughput::Compressor;
@@ -31,52 +30,57 @@ impl fmt::Display for InvalidCompactCache {
 
 impl core::error::Error for InvalidCompactCache {}
 
-/// Streaming height-`H` binary Merkle accumulator (`16 * (H + 1)` B stack, zero heap).
-pub(crate) struct MerkleStack<const H: usize> {
-    slots: [[u8; N]; H],
-    root: [u8; N],
-}
-
-impl<const H: usize> MerkleStack<H> {
-    #[inline]
-    pub(crate) const fn new() -> Self {
-        Self { slots: [[0u8; N]; H], root: [0u8; N] }
+/// Complete height-`H` streaming binary Merkle tree reduction (`16 * H` B stack, zero heap),
+/// consuming `2^H` leaves in batches of `BATCH` and returning the root only once every leaf has
+/// been reduced (making incomplete or out-of-order tree roots unrepresentable).
+pub(crate) fn reduce_merkle_tree_batched<const H: usize, const BATCH: usize>(
+    pub_oc: &Compressor,
+    mut next_batch: impl FnMut(usize) -> [[u8; N]; BATCH],
+    parent_ctr: impl Fn(usize, usize) -> u64,
+    mut on_node: impl FnMut(usize, usize, &[u8; N]),
+) -> [u8; N] {
+    const {
+        assert!(H > 0, "Merkle tree height must be positive");
+        assert!(BATCH > 0 && ((1usize << H) % BATCH == 0), "BATCH must divide 2^H");
     }
-
-    #[inline(always)]
-    pub(crate) fn push(
-        &mut self,
-        pub_oc: &Compressor,
-        local_idx: usize,
-        mut node: [u8; N],
-        parent_ctr: impl Fn(usize, usize) -> u64,
-        mut on_node: impl FnMut(usize, usize, &[u8; N]),
-    ) {
-        let mut idx = local_idx;
-        for (h, slot) in self.slots.iter_mut().enumerate() {
-            on_node(h, idx, &node);
-            if (idx & 1) == 0 {
-                *slot = node;
-                return;
-            }
-            let mut pair = [0u8; 32];
-            pair[..N].copy_from_slice(slot);
-            pair[N..].copy_from_slice(&node);
-            let parent_local = idx >> 1;
-            let parent_h = h + 1;
-            node = compress_at_16(pub_oc, &pair, parent_ctr(parent_h, parent_local));
-            idx = parent_local;
-            if parent_h == H {
-                on_node(parent_h, idx, &node);
-                self.root = node;
+    let mut slots = [[0u8; N]; H];
+    let mut root = [0u8; N];
+    let mut pair = [0u8; 32];
+    for q in 0..((1usize << H) / BATCH) {
+        let leaves = next_batch(q);
+        for (lane, mut node) in leaves.into_iter().enumerate() {
+            let mut idx = q * BATCH + lane;
+            for (h, slot) in slots.iter_mut().enumerate() {
+                on_node(h, idx, &node);
+                if (idx & 1) == 0 {
+                    *slot = node;
+                    break;
+                }
+                pair[..N].copy_from_slice(slot);
+                pair[N..].copy_from_slice(&node);
+                let parent_local = idx >> 1;
+                let parent_h = h + 1;
+                node = compress_at_16(pub_oc, &pair, parent_ctr(parent_h, parent_local));
+                idx = parent_local;
+                if parent_h == H {
+                    on_node(parent_h, idx, &node);
+                    root = node;
+                }
             }
         }
     }
+    root
+}
 
-    #[inline(always)]
-    pub(crate) const fn root(&self) -> [u8; N] {
-        self.root
-    }
+/// Complete height-`H` streaming binary Merkle tree reduction consuming leaves one at a time.
+#[inline]
+fn reduce_merkle_tree<const H: usize>(
+    pub_oc: &Compressor,
+    mut next_leaf: impl FnMut(usize) -> [u8; N],
+    parent_ctr: impl Fn(usize, usize) -> u64,
+    on_node: impl FnMut(usize, usize, &[u8; N]),
+) -> [u8; N] {
+    reduce_merkle_tree_batched::<H, 1>(pub_oc, |leaf| [next_leaf(leaf)], parent_ctr, on_node)
 }
 
 /// Zero-allocation `#![no_std]` Volatile BLINCS signing key for canonical `[10, 10, 14]`
@@ -98,26 +102,19 @@ impl CompactSigningKey {
     /// Generate a `CompactSigningKey` deterministically from a 32-byte `master_seed` (`[10, 10, 14]`),
     /// streaming all `16,384` top-layer leaves through a `14`-slot stack accumulator (`0 B` heap).
     pub fn from_seed(master_seed: &[u8; SEED_LEN]) -> Self {
-        ensure_init();
         let sk = SecretKey::derive(*master_seed);
         let pub_oc = sk.pub_on_core();
         let mut cache = [[0u8; N]; COMPACT_CACHE_SLOTS];
-        let mut stack = MerkleStack::<VOL_H2>::new();
-        for leaf in 0..VOL_L2_LEAVES {
-            let wpk = wots_pk_single(&sk, &pub_oc, 2, leaf as u64);
-            stack.push(
-                &pub_oc,
-                leaf,
-                wpk,
-                |h, u| t_ht_node(2, 0, VOL_H2 as u8, h as u8, u as u64),
-                |h, u, node| {
-                    if h >= COMPACT_CACHE_MIN_H {
-                        cache[heap_slot(VOL_H2, h, u)] = *node;
-                    }
-                },
-            );
-        }
-        let root = stack.root();
+        let root = reduce_merkle_tree::<VOL_H2>(
+            &pub_oc,
+            |leaf| wots_pk_single(&sk, &pub_oc, 2, leaf as u64),
+            |h, u| t_ht_node(2, 0, VOL_H2 as u8, h as u8, u as u64),
+            |h, u, node| {
+                if h >= COMPACT_CACHE_MIN_H {
+                    cache[heap_slot(VOL_H2, h, u)] = *node;
+                }
+            },
+        );
         let vk = compute_vk(sk.public_seed(), &root, Shape::VOLATILE_10_10_14.to_bytes());
         Self { sk, vk, cache }
     }
@@ -133,7 +130,6 @@ impl CompactSigningKey {
         verifying_key: VerifyingKey,
         cache_bytes: &[u8; COMPACT_CACHE_LEN],
     ) -> Result<Self, InvalidCompactCache> {
-        ensure_init();
         let sk = SecretKey::derive(*master_seed);
         let mut cache = [[0u8; N]; COMPACT_CACHE_SLOTS];
         for (slot, chunk) in cache.iter_mut().zip(cache_bytes.chunks_exact(N)) {
@@ -195,8 +191,8 @@ impl CompactSigningKey {
     /// Production callers should build with `panic = "abort"`, never wrap signing in
     /// `catch_unwind`, and treat `out` as unspecified if a call terminates abnormally.
     pub fn sign_into(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8], out: &mut [u8; VOLATILE_SIG_LEN]) {
-        let (r, _d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
-        self.assemble_and_verify(&r, &x, out);
+        let prep = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
+        self.assemble_and_verify(&prep.r, &prep.x, out);
     }
 
     /// Two-pass streaming sign into caller-owned `out` (`5,972` B, `0 B` heap).
@@ -209,8 +205,8 @@ impl CompactSigningKey {
         feed: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
         out: &mut [u8; VOLATILE_SIG_LEN],
     ) -> Result<(), SignError<E>> {
-        let (r, _d_msg, x) = prepare_sign_stream(&self.sk, &self.vk, opt_rand, ctx, feed)?;
-        self.assemble_and_verify(&r, &x, out);
+        let prep = prepare_sign_stream(&self.sk, &self.vk, opt_rand, ctx, feed)?;
+        self.assemble_and_verify(&prep.r, &prep.x, out);
         Ok(())
     }
 
@@ -221,20 +217,16 @@ impl CompactSigningKey {
             let fors_root = fors_sign_compact(&self.sk, &pub_oc, j, fors_idx, &mut body[off..off + FORS_SECTION_LEN]);
             off += FORS_SECTION_LEN;
 
-            let leaf0 = (j & ((1u64 << VOL_H0) - 1)) as usize;
-            let tree0 = j >> VOL_H0;
-            let leaf1 = (tree0 & ((1u64 << VOL_H1) - 1)) as usize;
-            let tree1 = tree0 >> VOL_H1;
-            let leaf2 = tree1 as usize;
+            let coords = HtCoords::from_j(j);
 
             // Layer 0 (h = 10)
             let (wots0, auth0) = body[off..off + WOTS_LAYER_LEN + VOL_H0 * N].split_at_mut(WOTS_LAYER_LEN);
-            let l0_root = self.sign_subtree_compact::<VOL_H0>(&pub_oc, 0, tree0, VOL_H0 as u8, 0, leaf0, &fors_root, wots0, auth0);
+            let l0_root = self.sign_subtree_compact::<VOL_H0>(&pub_oc, 0, coords.tree0, VOL_H0 as u8, 0, coords.leaf0, &fors_root, wots0, auth0);
             off += WOTS_LAYER_LEN + VOL_H0 * N;
 
             // Layer 1 (h = 10)
             let (wots1, auth1) = body[off..off + WOTS_LAYER_LEN + VOL_H1 * N].split_at_mut(WOTS_LAYER_LEN);
-            let l1_root = self.sign_subtree_compact::<VOL_H1>(&pub_oc, 1, tree1, VOL_H1 as u8, 0, leaf1, &l0_root, wots1, auth1);
+            let l1_root = self.sign_subtree_compact::<VOL_H1>(&pub_oc, 1, coords.tree1, VOL_H1 as u8, 0, coords.leaf1, &l0_root, wots1, auth1);
             off += WOTS_LAYER_LEN + VOL_H1 * N;
 
             // Layer 2 (h = 14) using 4 KiB Flash cache (h = 7..=14): rebuild 128-leaf pruned subtree,
@@ -242,8 +234,8 @@ impl CompactSigningKey {
             // authentication siblings; mandatory pre-release `VerifyCore` verifies the full path and
             // `H_VK` commitment before the signature can be released.
             let (wots2, auth2) = body[off..off + WOTS_LAYER_LEN + VOL_H2 * N].split_at_mut(WOTS_LAYER_LEN);
-            let sub_idx = leaf2 >> COMPACT_CACHE_MIN_H;
-            let local_target = leaf2 & (COMPACT_CACHE_SUB_LEAVES - 1);
+            let sub_idx = coords.leaf2 >> COMPACT_CACHE_MIN_H;
+            let local_target = coords.leaf2 & (COMPACT_CACHE_SUB_LEAVES - 1);
             let sub_root = self.sign_subtree_compact::<COMPACT_CACHE_MIN_H>(&pub_oc, 2, 0, VOL_H2 as u8, sub_idx, local_target, &l1_root, wots2, auth2);
             let cached_sub = self.cache[heap_slot(VOL_H2, COMPACT_CACHE_MIN_H, sub_idx)];
             if !ct_eq(&sub_root, &cached_sub) {
@@ -272,26 +264,22 @@ impl CompactSigningKey {
         auth_out: &mut [u8],
     ) -> [u8; N] {
         let pos_base = (tree << full_hl) + ((sub_idx as u64) << SUB_H);
-        let mut stack = MerkleStack::<SUB_H>::new();
-        for local in 0..(1usize << SUB_H) {
-            let wpk = if local == local_target {
-                wots_sign_capture_single(&self.sk, pub_oc, layer, pos_base + local as u64, digest, wots_out)
-            } else {
-                wots_pk_single(&self.sk, pub_oc, layer, pos_base + local as u64)
-            };
-            stack.push(
-                pub_oc,
-                local,
-                wpk,
-                |h, u_loc| t_ht_node(layer, tree, full_hl, h as u8, ((sub_idx << (SUB_H - h)) + u_loc) as u64),
-                |h, u_loc, node| {
-                    if h < SUB_H && u_loc == ((local_target >> h) ^ 1) {
-                        auth_out[h * N..(h + 1) * N].copy_from_slice(node);
-                    }
-                },
-            );
-        }
-        stack.root()
+        reduce_merkle_tree::<SUB_H>(
+            pub_oc,
+            |local| {
+                if local == local_target {
+                    wots_sign_capture_single(&self.sk, pub_oc, layer, pos_base + local as u64, digest, wots_out)
+                } else {
+                    wots_pk_single(&self.sk, pub_oc, layer, pos_base + local as u64)
+                }
+            },
+            |h, u_loc| t_ht_node(layer, tree, full_hl, h as u8, ((sub_idx << (SUB_H - h)) + u_loc) as u64),
+            |h, u_loc, node| {
+                if h < SUB_H && u_loc == ((local_target >> h) ^ 1) {
+                    auth_out[h * N..(h + 1) * N].copy_from_slice(node);
+                }
+            },
+        )
     }
 }
 
@@ -316,8 +304,8 @@ mod tests {
         let ctx = b"vnext-canon";
         let msg = b"BLINCS vNext Option 3 Volatile [10,10,14] canonical KAT";
         let mut sk = CompactSigningKey::from_seed(&seed);
-        let (_, _, x) = prepare_sign_slice(&sk.sk, &sk.vk, &opt_rand, ctx, msg);
-        let (_, j) = parse_selector(&x, Shape::VOLATILE_10_10_14, 0);
+        let prep = prepare_sign_slice(&sk.sk, &sk.vk, &opt_rand, ctx, msg);
+        let (_, j) = parse_selector(&prep.x, Shape::VOLATILE_10_10_14, 0);
         let leaf2 = (j >> (VOL_H0 + VOL_H1)) as usize;
         let sub_idx = leaf2 >> COMPACT_CACHE_MIN_H;
         // Corrupt the active h=7 pruned-subtree slot to trigger fail-stop abort.

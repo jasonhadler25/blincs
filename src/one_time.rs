@@ -1,9 +1,9 @@
 //! SME2-Contiguous Design X `WOTS-MT` (`w = 5, L = 64, S = 89`, `QuadFold64`) & canonical Volatile
 //! `[10, 10, 14]` hypertree signer with volatile-RAM `TopCache`.
 
-use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wots_mt_unrank};
 #[cfg(feature = "std")]
-use crate::params::{VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, heap_slot, t_ht_node, t_wots_fold};
+use crate::params::{HtCoords, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, heap_slot, t_ht_node, t_wots_fold};
+use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wots_mt_unrank};
 use blake3_servil_core::throughput::Compressor;
 #[cfg(feature = "std")]
 use std::cell::RefCell;
@@ -13,31 +13,37 @@ const HOST_WOTS_TILE: usize = 256;
 #[cfg(feature = "std")]
 const VOL_LOWER_LEAVES: usize = 1 << VOL_H0;
 #[cfg(feature = "std")]
-const _: () = assert!(VOL_H0 == VOL_H1, "canonical [10, 10, 14] lower layers share height 10");
+const _: () = {
+    assert!(VOL_H0 == VOL_H1, "canonical [10, 10, 14] lower layers share height 10");
+    assert!(VOL_L2_LEAVES % HOST_WOTS_TILE == 0, "top layer leaf count must be an exact multiple of HOST_WOTS_TILE");
+    assert!(VOL_LOWER_LEAVES % HOST_WOTS_TILE == 0, "lower layer leaf count must be an exact multiple of HOST_WOTS_TILE");
+};
 
+/// Single per-thread host signing workspace (`648 KiB` total) reused sequentially across
+/// FORS signing (`fors_sign_host`), lower hypertree signing, and `TopCache` construction.
 #[cfg(feature = "std")]
-struct WotsTileScratch {
-    raw: Box<[[u8; N]]>,
-    cur: Box<[[u8; N]]>,
-    mid0: Box<[[u8; N]]>,
-    mid1: Box<[[u8; N]]>,
-    ctrs: Box<[u64]>,
+pub(crate) struct WotsTileScratch {
+    pub(crate) raw: Box<[[u8; N]]>,
+    pub(crate) cur: Box<[[u8; N]]>,
+    pub(crate) mid0: Box<[[u8; N]]>,
+    pub(crate) mid1: Box<[[u8; N]]>,
+    pub(crate) ctrs: Box<[u64]>,
 }
 
 #[cfg(feature = "std")]
-struct LowerTreeScratch {
-    tile: WotsTileScratch,
+pub(crate) struct HostScratch {
+    pub(crate) tile: WotsTileScratch,
     tree_cur: Box<[[u8; N]; VOL_LOWER_LEAVES]>,
     tree_next: Box<[[u8; N]; VOL_LOWER_LEAVES / 2]>,
 }
 
 #[cfg(feature = "std")]
 thread_local! {
-    static WOTS_SCRATCH: RefCell<Option<LowerTreeScratch>> = const { RefCell::new(None) };
+    static HOST_SCRATCH: RefCell<Option<HostScratch>> = const { RefCell::new(None) };
 }
 
 #[cfg(feature = "std")]
-impl LowerTreeScratch {
+impl HostScratch {
     fn new() -> Self {
         Self {
             tile: WotsTileScratch {
@@ -53,8 +59,8 @@ impl LowerTreeScratch {
     }
 
     #[inline]
-    fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
-        WOTS_SCRATCH.with(|cell| {
+    pub(crate) fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        HOST_SCRATCH.with(|cell| {
             let mut slot = cell.borrow_mut();
             let s = slot.get_or_insert_with(Self::new);
             f(s)
@@ -114,9 +120,10 @@ fn wots_advance_and_capture(pub_oc: &Compressor, layer: u8, pos: u64, digest: &[
     }
 }
 
-/// Compute `count` (`<= 256`) contiguous `WOTS-MT` public keys starting at `(layer, pos_start)`,
-/// leveraging Design X's SME2-contiguous `WOTS_PRF` (`pos<<5|pair`) and stride-4 `WOTS_CHAIN`
-/// (`pos<<8|(c<<2)|step`), optionally capturing one `WOTS_SignCapture` leaf in the same pass!
+/// Compute a full tile (`HOST_WOTS_TILE = 256`) of contiguous `WOTS-MT` public keys starting at
+/// `(layer, pos_start)`, leveraging Design X's SME2-contiguous `WOTS_PRF` (`pos<<5|pair`) and
+/// stride-4 `WOTS_CHAIN` (`pos<<8|(c<<2)|step`), optionally capturing one `WOTS_SignCapture` leaf
+/// in the same pass.
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
 fn gen_wots_leaves_tile(
@@ -126,17 +133,16 @@ fn gen_wots_leaves_tile(
     pub_oc: &Compressor,
     layer: u8,
     pos_start: u64,
-    count: usize,
     capture: Option<(usize, &[u8; N], &mut [u8])>,
     leaves_out: &mut [[u8; N]],
 ) {
-    assert!(count <= HOST_WOTS_TILE && leaves_out.len() == count);
-    let n_chains = count * WOTS_LEN;
-    // Design X guarantees all 32*count WOTS_PRF pairs are strictly contiguous in counter space!
-    sk.wots_prf_range(true, layer, pos_start, 0, &mut sc.raw[..n_chains]);
+    assert_eq!(leaves_out.len(), HOST_WOTS_TILE);
+    const N_CHAINS: usize = HOST_WOTS_TILE * WOTS_LEN;
+    // Design X guarantees all 32 * HOST_WOTS_TILE WOTS_PRF pairs are strictly contiguous in counter space.
+    sk.wots_prf_range(true, layer, pos_start, 0, &mut sc.raw[..N_CHAINS]);
 
     if let Some((rel, digest, sig_out)) = capture {
-        assert!(rel < count && sig_out.len() == WOTS_LAYER_LEN);
+        assert!(rel < HOST_WOTS_TILE && sig_out.len() == WOTS_LAYER_LEN);
         if rel > 0 {
             let prefix = rel * WOTS_LEN;
             pub_bulk.compress_chains_16_strided_trunc16(
@@ -151,57 +157,56 @@ fn gen_wots_leaves_tile(
         let target_pos = pos_start + (rel as u64);
         sc.cur[target_base..target_base + WOTS_LEN].copy_from_slice(&sc.raw[target_base..target_base + WOTS_LEN]);
         wots_advance_and_capture(pub_oc, layer, target_pos, digest, &mut sc.cur[target_base..target_base + WOTS_LEN], sig_out);
-        if rel + 1 < count {
+        if rel + 1 < HOST_WOTS_TILE {
             let suffix_start = (rel + 1) * WOTS_LEN;
             pub_bulk.compress_chains_16_strided_trunc16(
-                &sc.raw[suffix_start..n_chains],
+                &sc.raw[suffix_start..N_CHAINS],
                 t_wots_chain(layer, pos_start + (rel + 1) as u64, 0, 0),
                 4,
                 u32::from(WOTS_STEPS),
-                &mut sc.cur[suffix_start..n_chains],
+                &mut sc.cur[suffix_start..N_CHAINS],
             );
         }
     } else {
-        // Pure keygen/subtree wave: ALL 64*count chains in ONE stride-4 SIMD call!
+        // Pure keygen/subtree wave: ALL 64 * HOST_WOTS_TILE chains in ONE stride-4 SIMD call.
         pub_bulk.compress_chains_16_strided_trunc16(
-            &sc.raw[..n_chains],
+            &sc.raw[..N_CHAINS],
             t_wots_chain(layer, pos_start, 0, 0),
             4,
             u32::from(WOTS_STEPS),
-            &mut sc.cur[..n_chains],
+            &mut sc.cur[..N_CHAINS],
         );
     }
 
-    // Batched QuadFold64 across all `count` leaves in the tile (`16 -> 4 -> 1`).
-    let m0 = count * 16;
-    for l in 0..count {
+    // Batched QuadFold64 across all `HOST_WOTS_TILE` leaves in the tile (`16 -> 4 -> 1`).
+    const M0: usize = HOST_WOTS_TILE * 16;
+    for l in 0..HOST_WOTS_TILE {
         let base = t_wots_fold(layer, pos_start + l as u64, 0);
         for q in 0..16 {
             sc.ctrs[l * 16 + q] = base | (q as u64);
         }
     }
-    let (b0, r0) = sc.cur[..n_chains].as_flattened().as_chunks::<64>();
-    debug_assert!(r0.is_empty() && b0.len() == m0);
-    pub_bulk.compress_many_at_trunc16(b0, &sc.ctrs[..m0], &mut sc.mid0[..m0]);
+    let (b0, r0) = sc.cur[..N_CHAINS].as_flattened().as_chunks::<64>();
+    debug_assert!(r0.is_empty() && b0.len() == M0);
+    pub_bulk.compress_many_at_trunc16(b0, &sc.ctrs[..M0], &mut sc.mid0[..M0]);
 
-    let m1 = count * 4;
-    for l in 0..count {
+    const M1: usize = HOST_WOTS_TILE * 4;
+    for l in 0..HOST_WOTS_TILE {
         let base = t_wots_fold(layer, pos_start + l as u64, 16);
         for q in 0..4 {
             sc.ctrs[l * 4 + q] = base | (q as u64);
         }
     }
-    let (b1, r1) = sc.mid0[..m0].as_flattened().as_chunks::<64>();
-    debug_assert!(r1.is_empty() && b1.len() == m1);
-    pub_bulk.compress_many_at_trunc16(b1, &sc.ctrs[..m1], &mut sc.mid1[..m1]);
+    let (b1, r1) = sc.mid0[..M0].as_flattened().as_chunks::<64>();
+    debug_assert!(r1.is_empty() && b1.len() == M1);
+    pub_bulk.compress_many_at_trunc16(b1, &sc.ctrs[..M1], &mut sc.mid1[..M1]);
 
-    for l in 0..count {
+    for l in 0..HOST_WOTS_TILE {
         sc.ctrs[l] = t_wots_fold(layer, pos_start + l as u64, 20);
     }
-    let (b2, r2) = sc.mid1[..m1].as_flattened().as_chunks::<64>();
-    debug_assert!(r2.is_empty() && b2.len() == count);
-    let th2 = if count >= 64 { pub_bulk } else { pub_oc };
-    th2.compress_many_at_trunc16(b2, &sc.ctrs[..count], leaves_out);
+    let (b2, r2) = sc.mid1[..M1].as_flattened().as_chunks::<64>();
+    debug_assert!(r2.is_empty() && b2.len() == HOST_WOTS_TILE);
+    pub_bulk.compress_many_at_trunc16(b2, &sc.ctrs[..HOST_WOTS_TILE], leaves_out);
 }
 
 /// Build the full volatile-RAM top-layer `TopCache` (`h = 0..=14`) for canonical `[10, 10, 14]`.
@@ -211,13 +216,9 @@ pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
 
-    LowerTreeScratch::with(|sc| {
-        let mut leaf = 0usize;
-        while leaf < VOL_L2_LEAVES {
-            let take = (VOL_L2_LEAVES - leaf).min(HOST_WOTS_TILE);
-            let dst = &mut nodes[VOL_L2_LEAVES + leaf..VOL_L2_LEAVES + leaf + take];
-            gen_wots_leaves_tile(&mut sc.tile, sk, &pub_bulk, &pub_oc, 2, leaf as u64, take, None, dst);
-            leaf += take;
+    HostScratch::with(|sc| {
+        for (tile_idx, dst) in nodes[VOL_L2_LEAVES..].chunks_exact_mut(HOST_WOTS_TILE).enumerate() {
+            gen_wots_leaves_tile(&mut sc.tile, sk, &pub_bulk, &pub_oc, 2, (tile_idx * HOST_WOTS_TILE) as u64, None, dst);
         }
     });
 
@@ -241,6 +242,7 @@ pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
 fn sign_lower_layer_host(
+    sc: &mut HostScratch,
     sk: &SecretKey,
     pub_bulk: &Compressor,
     pub_oc: &Compressor,
@@ -254,61 +256,53 @@ fn sign_lower_layer_host(
     let (wots_out, auth_out) = layer_out.split_at_mut(WOTS_LAYER_LEN);
     let pos_base = tree << VOL_H0;
 
-    LowerTreeScratch::with(|sc| {
-        let mut start = 0usize;
-        while start < VOL_LOWER_LEAVES {
-            let take = (VOL_LOWER_LEAVES - start).min(HOST_WOTS_TILE);
-            let cap = if leaf >= start && leaf < start + take { Some((leaf - start, digest, &mut *wots_out)) } else { None };
-            gen_wots_leaves_tile(&mut sc.tile, sk, pub_bulk, pub_oc, layer, pos_base + start as u64, take, cap, &mut sc.tree_cur[start..start + take]);
-            start += take;
-        }
+    for (tile_idx, dst) in sc.tree_cur.chunks_exact_mut(HOST_WOTS_TILE).enumerate() {
+        let start = tile_idx * HOST_WOTS_TILE;
+        let cap = if leaf >= start && leaf < start + HOST_WOTS_TILE { Some((leaf - start, digest, &mut *wots_out)) } else { None };
+        gen_wots_leaves_tile(&mut sc.tile, sk, pub_bulk, pub_oc, layer, pos_base + start as u64, cap, dst);
+    }
 
-        let mut stride = VOL_LOWER_LEAVES;
-        let mut idx = leaf;
-        let (mut src, mut dst): (&mut [[u8; N]], &mut [[u8; N]]) = (&mut sc.tree_cur[..], &mut sc.tree_next[..]);
-        for h in 1..=VOL_H0 {
-            let sib = idx ^ 1;
-            auth_out[(h - 1) * N..h * N].copy_from_slice(&src[sib]);
-            let np = stride / 2;
-            let (pairs, rem) = src[..stride].as_flattened().as_chunks::<32>();
-            debug_assert!(rem.is_empty() && pairs.len() == np);
-            let th = if np >= 64 { pub_bulk } else { pub_oc };
-            th.compress_many_32_sequential_trunc16(pairs, t_ht_node(layer, tree, VOL_H0 as u8, h as u8, 0), &mut dst[..np]);
-            core::mem::swap(&mut src, &mut dst);
-            stride = np;
-            idx >>= 1;
-        }
-        src[0]
-    })
+    let mut stride = VOL_LOWER_LEAVES;
+    let mut idx = leaf;
+    let (mut src, mut dst): (&mut [[u8; N]], &mut [[u8; N]]) = (&mut sc.tree_cur[..], &mut sc.tree_next[..]);
+    for h in 1..=VOL_H0 {
+        let sib = idx ^ 1;
+        auth_out[(h - 1) * N..h * N].copy_from_slice(&src[sib]);
+        let np = stride / 2;
+        let (pairs, rem) = src[..stride].as_flattened().as_chunks::<32>();
+        debug_assert!(rem.is_empty() && pairs.len() == np);
+        let th = if np >= 64 { pub_bulk } else { pub_oc };
+        th.compress_many_32_sequential_trunc16(pairs, t_ht_node(layer, tree, VOL_H0 as u8, h as u8, 0), &mut dst[..np]);
+        core::mem::swap(&mut src, &mut dst);
+        stride = np;
+        idx >>= 1;
+    }
+    src[0]
 }
 
 /// Sign the canonical Volatile `[10, 10, 14]` hypertree using `top_cache` for Layer 2,
 /// writing all WOTS signatures and Merkle auth paths into `ht_out`.
 #[cfg(feature = "std")]
-pub(crate) fn sign_hypertree_host(sk: &SecretKey, top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
+pub(crate) fn sign_hypertree_host(sc: &mut HostScratch, sk: &SecretKey, top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
-    let leaf0 = (j & ((1u64 << VOL_H0) - 1)) as usize;
-    let tree0 = j >> VOL_H0;
-    let leaf1 = (tree0 & ((1u64 << VOL_H1) - 1)) as usize;
-    let tree1 = tree0 >> VOL_H1;
-    let leaf2 = tree1 as usize;
+    let coords = HtCoords::from_j(j);
 
     let mut off = 0usize;
     let l0_len = WOTS_LAYER_LEN + VOL_H0 * N;
-    let l0_root = sign_lower_layer_host(sk, &pub_bulk, &pub_oc, 0, tree0, leaf0, &fors_root, &mut ht_out[off..off + l0_len]);
+    let l0_root = sign_lower_layer_host(sc, sk, &pub_bulk, &pub_oc, 0, coords.tree0, coords.leaf0, &fors_root, &mut ht_out[off..off + l0_len]);
     off += l0_len;
 
     let l1_len = WOTS_LAYER_LEN + VOL_H1 * N;
-    let l1_root = sign_lower_layer_host(sk, &pub_bulk, &pub_oc, 1, tree1, leaf1, &l0_root, &mut ht_out[off..off + l1_len]);
+    let l1_root = sign_lower_layer_host(sc, sk, &pub_bulk, &pub_oc, 1, coords.tree1, coords.leaf1, &l0_root, &mut ht_out[off..off + l1_len]);
     off += l1_len;
 
     let l2_len = WOTS_LAYER_LEN + VOL_H2 * N;
     let (wots2, auth2) = ht_out[off..off + l2_len].split_at_mut(WOTS_LAYER_LEN);
     let mut cur = [[0u8; N]; WOTS_LEN];
-    sk.wots_prf_range(false, 2, leaf2 as u64, 0, &mut cur);
-    wots_advance_and_capture(&pub_oc, 2, leaf2 as u64, &l1_root, &mut cur, wots2);
-    top_cache.write_auth_path(leaf2, auth2);
+    sk.wots_prf_range(false, 2, coords.leaf2 as u64, 0, &mut cur);
+    wots_advance_and_capture(&pub_oc, 2, coords.leaf2 as u64, &l1_root, &mut cur, wots2);
+    top_cache.write_auth_path(coords.leaf2, auth2);
     off += l2_len;
     debug_assert_eq!(off, ht_out.len());
 }

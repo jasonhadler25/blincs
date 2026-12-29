@@ -2,11 +2,9 @@ use crate::params::{N, ensure_init};
 use blake3_servil_core::{Mode, convenience};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{Hash, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
 
 const SEED_FILE_LEN: usize = 32;
 
@@ -14,11 +12,9 @@ const SEED_FILE_LEN: usize = 32;
 const CTX_MIX: &str = "BLINCS 2026-12-08 randomness: mix";
 const CTX_NEXT_SEED: &str = "BLINCS 2026-12-08 randomness: next seed";
 const CTX_RUN_KEY: &str = "BLINCS 2026-12-08 randomness: key of this run";
-const CTX_KEYGEN_KEY: &str = "BLINCS 2026-12-08 randomness: keygen key";
 
 #[inline]
 fn derive_key(context: &str, material: &[u8]) -> [u8; 32] {
-    ensure_init();
     *convenience::hash_with(Mode::DeriveKey(context), material).as_bytes()
 }
 
@@ -72,6 +68,7 @@ fn read_os_randomness() -> io::Result<[u8; 32]> {
 
     #[cfg(target_os = "windows")]
     {
+        // Sound: standard Windows CNG `BCryptGenRandom` signature in `bcrypt.dll`.
         #[link(name = "bcrypt")]
         unsafe extern "system" {
             fn BCryptGenRandom(h_algorithm: *mut core::ffi::c_void, pb_buffer: *mut u8, cb_buffer: u32, dw_flags: u32) -> i32;
@@ -94,23 +91,9 @@ fn read_os_randomness() -> io::Result<[u8; 32]> {
     }
 }
 
-/// Mix optional prior persisted salt, OS randomness, process ID, and monotonic clock bytes
-/// directly into a stack BLAKE3 `DeriveKey(CTX_MIX)` hasher (zero heap allocations).
+/// Mix optional prior persisted salt, OS randomness, and process ID directly into a stack
+/// BLAKE3 `DeriveKey(CTX_MIX)` hasher (zero heap allocations).
 fn mix_pool(prior_salt: Option<&[u8; SEED_FILE_LEN]>, system: &[u8; 32], pid: u32) -> [u8; 32] {
-    ensure_init();
-    struct Feed<'a> {
-        h: &'a mut convenience::Hasher,
-        wrote: usize,
-    }
-    impl Hasher for Feed<'_> {
-        fn write(&mut self, bytes: &[u8]) {
-            self.h.update(bytes);
-            self.wrote += bytes.len();
-        }
-        fn finish(&self) -> u64 {
-            0
-        }
-    }
     let mut h = convenience::Hasher::new(Mode::DeriveKey(CTX_MIX), None);
     match prior_salt {
         Some(salt) => {
@@ -123,14 +106,11 @@ fn mix_pool(prior_salt: Option<&[u8; SEED_FILE_LEN]>, system: &[u8; 32], pid: u3
     }
     h.update(system);
     h.update(&pid.to_le_bytes());
-    let mut feed = Feed { h: &mut h, wrote: 0 };
-    Instant::now().hash(&mut feed);
-    assert!(feed.wrote > 0, "monotonic clock yielded no bytes");
     *h.finalize().as_bytes()
 }
 
-fn expand_pool(pool: &[u8; 32]) -> ([u8; SEED_FILE_LEN], [u8; 32], [u8; 32]) {
-    (derive_key(CTX_NEXT_SEED, pool), derive_key(CTX_RUN_KEY, pool), derive_key(CTX_KEYGEN_KEY, pool))
+fn expand_pool(pool: &[u8; 32]) -> ([u8; SEED_FILE_LEN], [u8; 32]) {
+    (derive_key(CTX_NEXT_SEED, pool), derive_key(CTX_RUN_KEY, pool))
 }
 
 fn read_exact_seed(file: &mut impl Read) -> io::Result<[u8; SEED_FILE_LEN]> {
@@ -155,45 +135,28 @@ fn read_exact_seed(file: &mut impl Read) -> io::Result<[u8; SEED_FILE_LEN]> {
 
 #[cfg(unix)]
 mod unix_abi {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub const O_NONBLOCK: i32 = 0x0004;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub const ELOOP: i32 = 62;
 
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "s390x")
-    ))]
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "riscv64")))]
     pub const O_NOFOLLOW: i32 = 0o0040_0000;
-    #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub const O_NOFOLLOW: i32 = 0o0010_0000;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
     pub const O_NONBLOCK: i32 = 0o0000_4000;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
     pub const ELOOP: i32 = 40;
 
     #[cfg(not(any(
-        target_os = "macos",
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        )
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))
     )))]
     compile_error!(
-        "blincs `std` requires an explicit atomic no-follow ABI definition (Linux on supported arches, macOS, or Windows); use `default-features = false` for `#![no_std]`"
+        "blincs `std` supports Linux (x86_64/aarch64/riscv64), macOS (aarch64/x86_64), and Windows (x86_64); use `default-features = false` for `#![no_std]`"
     );
 }
 
@@ -249,14 +212,19 @@ fn parent_dir(path: &Path) -> io::Result<&Path> {
 
 fn temp_sibling_path(path: &Path) -> io::Result<PathBuf> {
     let parent = parent_dir(path)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("blincs-salt");
     let os_rand = read_os_randomness()?;
     let mut suffix = String::with_capacity(2 * N);
     for &b in &os_rand[..N] {
         use std::fmt::Write;
         write!(&mut suffix, "{b:02x}").unwrap();
     }
-    Ok(parent.join(format!(".{name}.{suffix}.tmp")))
+    Ok(parent.join(format!(".blincs-salt.{suffix}.tmp")))
+}
+
+/// Closed seed-file publication policy: either atomic no-replace creation or UID-checked replacement.
+enum Publication {
+    Create,
+    Replace { prior_uid: u32 },
 }
 
 fn write_temp_seed(tmp: &Path, seed: &[u8; SEED_FILE_LEN], expected_uid: Option<u32>) -> io::Result<()> {
@@ -289,18 +257,25 @@ fn write_temp_seed(tmp: &Path, seed: &[u8; SEED_FILE_LEN], expected_uid: Option<
     Ok(())
 }
 
-fn publish_seed_file(path: &Path, seed: &[u8; SEED_FILE_LEN], replace: bool, expected_uid: Option<u32>) -> io::Result<()> {
+fn publish_seed_file(path: &Path, seed: &[u8; SEED_FILE_LEN], mode: Publication) -> io::Result<()> {
     let tmp = temp_sibling_path(path)?;
+    let expected_uid = match mode {
+        Publication::Create => None,
+        Publication::Replace { prior_uid } => Some(prior_uid),
+    };
     write_temp_seed(&tmp, seed, expected_uid)?;
-    if replace {
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
+    match mode {
+        Publication::Replace { .. } => {
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
-    } else {
-        let link_res = fs::hard_link(&tmp, path);
-        let _ = fs::remove_file(&tmp);
-        link_res?;
+        Publication::Create => {
+            let link_res = fs::hard_link(&tmp, path);
+            let _ = fs::remove_file(&tmp);
+            link_res?;
+        }
     }
     #[cfg(unix)]
     File::open(parent_dir(path)?)?.sync_all()?;
@@ -308,8 +283,7 @@ fn publish_seed_file(path: &Path, seed: &[u8; SEED_FILE_LEN], replace: bool, exp
 }
 
 struct RatchetState {
-    run_key: [u8; 32],
-    keygen_key: [u8; 32],
+    key: [u8; 32],
     count: u64,
 }
 
@@ -385,14 +359,14 @@ impl Randomness {
         let path = path.as_ref();
         let pool = mix_pool(None, &read_os_randomness()?, std::process::id());
         let next_seed = derive_key(CTX_NEXT_SEED, &pool);
-        publish_seed_file(path, &next_seed, false, None)
+        publish_seed_file(path, &next_seed, Publication::Create)
     }
 
-    /// Read the existing 32-byte state file at `path` and mix it with OS randomness,
-    /// the process ID and the monotonic clock. Rotate `path` to a fresh 32-byte
-    /// successor by syncing a sibling temporary file and renaming it into place.
-    /// Concurrent startups use no locks: the last writer wins. On Unix the parent
-    /// directory is also synced after the rename.
+    /// Read the existing 32-byte state file at `path` and mix it with OS randomness
+    /// and the process ID. Rotate `path` to a fresh 32-byte successor by syncing a
+    /// sibling temporary file and renaming it into place. Concurrent startups use no
+    /// locks: the last writer wins. On Unix the parent directory is also synced after
+    /// the rename.
     ///
     /// Store state files in a private directory owned by the signer user. Only a
     /// regular file of exactly 32 bytes is accepted. Unix rejects symlinks at the
@@ -409,17 +383,18 @@ impl Randomness {
         drop(f);
 
         let pool = mix_pool(Some(&prior), &read_os_randomness()?, std::process::id());
-        let (next_seed, run_key, keygen_key) = expand_pool(&pool);
-        publish_seed_file(path, &next_seed, true, Some(prior_uid))?;
+        let (next_seed, key) = expand_pool(&pool);
+        publish_seed_file(path, &next_seed, Publication::Replace { prior_uid })?;
 
-        Ok(Self { state: Mutex::new(RatchetState { run_key, keygen_key, count: 0 }) })
+        Ok(Self { state: Mutex::new(RatchetState { key, count: 0 }) })
     }
 
-    /// Fast-key-erasure BLAKE3 keyed XOF ratchet: mixes 32 fresh OS bytes and the monotonic
-    /// counter under the selected key, overwrites that key with the first 32 output bytes,
-    /// and returns the remaining 32 bytes.
-    fn ratchet_32(&self, use_keygen_key: bool, os_bytes: [u8; 32]) -> [u8; 32] {
-        ensure_init();
+    /// Draw 32 fresh bytes by mixing fresh OS cryptographic randomness and the monotonic counter
+    /// into the fast-key-erasure BLAKE3 keyed XOF ratchet (overwriting `key` with the first 32
+    /// output bytes for forward secrecy and returning the remaining 32 bytes). Panics fail-closed
+    /// if the OS RNG fails.
+    pub(crate) fn draw(&self) -> [u8; 32] {
+        let os_bytes = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
         let mut st = self.state.lock().expect("randomness state poisoned");
         let counter = st.count;
         st.count = st.count.checked_add(1).expect("randomness draw counter exhausted");
@@ -428,36 +403,20 @@ impl Randomness {
         input[..32].copy_from_slice(&os_bytes);
         input[32..40].copy_from_slice(&counter.to_le_bytes());
 
-        let key = if use_keygen_key { &mut st.keygen_key } else { &mut st.run_key };
         let mut xof_buf = [0u8; 64];
-        convenience::hash_xof(Mode::Keyed(key), &input).fill(&mut xof_buf);
-        key.copy_from_slice(&xof_buf[..32]);
+        convenience::hash_xof(Mode::Keyed(&st.key), &input).fill(&mut xof_buf);
+        st.key.copy_from_slice(&xof_buf[..32]);
         let mut out = [0u8; 32];
         out.copy_from_slice(&xof_buf[32..64]);
         out
     }
 
-    /// Draw a fresh 32-byte per-signature `opt_rand` by mixing fresh OS cryptographic randomness
-    /// into the fast-key-erasure ratcheting `run_key`. Panics fail-closed if the OS RNG fails.
-    pub(crate) fn draw(&self) -> [u8; 32] {
-        let os_bytes = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
-        self.ratchet_32(false, os_bytes)
-    }
-
-    /// Draw a 32-byte Option 3 `master_seed` for key generation, mixing fresh OS entropy into the
-    /// fast-key-erasure ratcheting `keygen_key` (panics fail-closed if OS RNG fails).
-    pub(crate) fn draw_for_keygen(&self) -> [u8; 32] {
-        let os_bytes = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
-        self.ratchet_32(true, os_bytes)
-    }
-
-    /// Mix a 32-byte message-derived digest (e.g., `D_msg` from a signing call) into both
-    /// fast-key-erasure ratchet keys (`run_key` and `keygen_key`). Under the keyed-BLAKE3 PRF
-    /// assumption, public or predictable messages are not relied upon as an entropy source, while
-    /// confidential or unpredictable signed messages can contribute additional uncertainty even if
-    /// the platform OS CSPRNG is compromised. This supplements, and never replaces, the OS CSPRNG.
+    /// Mix a 32-byte message-derived digest (e.g., `D_msg` from a signing call) into the
+    /// fast-key-erasure ratchet key. Under the keyed-BLAKE3 PRF assumption, public or predictable
+    /// messages are not relied upon as an entropy source, while confidential or unpredictable
+    /// signed messages can contribute additional uncertainty even if the platform OS CSPRNG is
+    /// compromised. This supplements, and never replaces, the OS CSPRNG.
     pub(crate) fn mix_entropy(&self, extra: &[u8; 32]) {
-        ensure_init();
         let mut st = self.state.lock().expect("randomness state poisoned");
         let counter = st.count;
         st.count = st.count.checked_add(1).expect("randomness draw counter exhausted");
@@ -466,8 +425,7 @@ impl Randomness {
         input[..32].copy_from_slice(extra);
         input[32..40].copy_from_slice(&counter.to_le_bytes());
 
-        st.run_key = *convenience::hash_with(Mode::Keyed(&st.run_key), &input).as_bytes();
-        st.keygen_key = *convenience::hash_with(Mode::Keyed(&st.keygen_key), &input).as_bytes();
+        st.key = *convenience::hash_with(Mode::Keyed(&st.key), &input).as_bytes();
     }
 }
 
