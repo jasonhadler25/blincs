@@ -211,6 +211,18 @@ if platform.machine().lower() in ("x86_64", "amd64", "aarch64", "arm64"):
             False,
         )
     )
+    CONTROLS.append(
+        (
+            "verify_batch verifies non-contiguous peers marked in its window bitmask",
+            "crates/blincs-verify/src/quorum.rs",
+            "                done |= 1u64 << peer;\n                let mut vks = [[0u8; crate::shape::VERIFYING_KEY_LEN]; VERIFY_BATCH_CAP];",
+            "                done |= 1u64 << peer;\n                if peer > j + 1 {\n                    if !verify_parsed(win[j].0.as_bytes(), &hdr0, ctx, msg, sig0) {\n                        return Err(VerifyError::InvalidSignature);\n                    }\n                    continue;\n                }\n                let mut vks = [[0u8; crate::shape::VERIFYING_KEY_LEN]; VERIFY_BATCH_CAP];",
+            ["--test", "kats_and_quorum"],
+            "verify_batch_noncontiguous_interleaved_window_boundary_and_tampers",
+            "non-contiguous verify_batch must reject tampered slot",
+            False,
+        )
+    )
 
 
 def run_bounded(cmd, cwd, env, timeout_secs, label):

@@ -352,50 +352,70 @@ pub fn verify_batch(items: &[(VerifyingKey, &[u8])], ctx: &[u8], msg: &[u8]) -> 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         use crate::verify_core::{VERIFY_BATCH_CAP, verify_parsed_same_key_batch};
-        let mut i = 0usize;
-        while i < items.len() {
-            let sig0 = items[i].1;
-            let hdr0 = parse_and_validate_header(sig0).ok_or(VerifyError::InvalidHeader)?;
-            let hdr_len = hdr0.shape.header_len();
-            let p_off = hdr_len - 64;
-            // Fast raw-slice peek avoids batch array setup on isolated/distinct-key runs.
-            let next_matches = items.get(i + 1).is_some_and(|&(_, next_sig)| {
-                next_sig.len() == sig0.len() && next_sig[0..4] == sig0[0..4] && next_sig[p_off..p_off + 32] == sig0[p_off..p_off + 32]
-            });
-            if !next_matches {
-                if !verify_parsed(items[i].0.as_bytes(), &hdr0, ctx, msg, sig0) {
-                    return Err(VerifyError::InvalidSignature);
+        // Group matching `(shape, P)` signatures across non-contiguous positions inside fixed
+        // 64-item windows using a single `u64` stack bitmask (`0 B` heap, `#![no_std]`), so
+        // interleaved multi-signer batches (e.g. blockchain blocks) still get lockstep SIMD
+        // batching while truly unique keys pay only a tiny raw-slice scan and stay on `verify_parsed`.
+        const GROUP_WINDOW: usize = 64;
+        for win in items.chunks(GROUP_WINDOW) {
+            let mut done = 0u64;
+            for j in 0..win.len() {
+                if (done & (1u64 << j)) != 0 {
+                    continue;
                 }
-                i += 1;
-                continue;
-            }
-            let mut vks = [[0u8; crate::shape::VERIFYING_KEY_LEN]; VERIFY_BATCH_CAP];
-            let mut hdrs = [hdr0; VERIFY_BATCH_CAP];
-            let mut sigs: [&[u8]; VERIFY_BATCH_CAP] = [sig0; VERIFY_BATCH_CAP];
-            vks[0] = *items[i].0.as_bytes();
-            let mut run = 1usize;
-            while run < VERIFY_BATCH_CAP && i + run < items.len() {
-                let next_sig = items[i + run].1;
-                if next_sig.len() != sig0.len() || next_sig[0..4] != sig0[0..4] || next_sig[p_off..p_off + 32] != sig0[p_off..p_off + 32] {
-                    break;
-                }
-                let Some(hdr) = parse_and_validate_header(next_sig) else {
-                    break;
+                done |= 1u64 << j;
+                let sig0 = win[j].1;
+                let hdr0 = parse_and_validate_header(sig0).ok_or(VerifyError::InvalidHeader)?;
+                let hdr_len = hdr0.shape.header_len();
+                let p_off = hdr_len - 64;
+                // Find the first matching unvisited peer before initializing stack batch arrays.
+                let first_peer = ((j + 1)..win.len()).find(|&k| {
+                    if (done & (1u64 << k)) != 0 {
+                        return false;
+                    }
+                    let s = win[k].1;
+                    s.len() == sig0.len() && s[0..4] == sig0[0..4] && s[p_off..p_off + 32] == sig0[p_off..p_off + 32]
+                });
+                let Some(peer) = first_peer else {
+                    if !verify_parsed(win[j].0.as_bytes(), &hdr0, ctx, msg, sig0) {
+                        return Err(VerifyError::InvalidSignature);
+                    }
+                    continue;
                 };
-                debug_assert!(hdr.p == hdr0.p && hdr.shape == hdr0.shape);
-                vks[run] = *items[i + run].0.as_bytes();
-                hdrs[run] = hdr;
-                sigs[run] = next_sig;
-                run += 1;
-            }
-            if run >= 2 {
+                let hdr_peer = parse_and_validate_header(win[peer].1).ok_or(VerifyError::InvalidHeader)?;
+                debug_assert!(hdr_peer.p == hdr0.p && hdr_peer.shape == hdr0.shape);
+                done |= 1u64 << peer;
+                let mut vks = [[0u8; crate::shape::VERIFYING_KEY_LEN]; VERIFY_BATCH_CAP];
+                let mut hdrs = [hdr0; VERIFY_BATCH_CAP];
+                let mut sigs: [&[u8]; VERIFY_BATCH_CAP] = [sig0; VERIFY_BATCH_CAP];
+                vks[0] = *win[j].0.as_bytes();
+                vks[1] = *win[peer].0.as_bytes();
+                hdrs[1] = hdr_peer;
+                sigs[1] = win[peer].1;
+                let mut run = 2usize;
+                for k in (peer + 1)..win.len() {
+                    if run >= VERIFY_BATCH_CAP {
+                        break;
+                    }
+                    if (done & (1u64 << k)) != 0 {
+                        continue;
+                    }
+                    let next_sig = win[k].1;
+                    if next_sig.len() != sig0.len() || next_sig[0..4] != sig0[0..4] || next_sig[p_off..p_off + 32] != sig0[p_off..p_off + 32] {
+                        continue;
+                    }
+                    let hdr = parse_and_validate_header(next_sig).ok_or(VerifyError::InvalidHeader)?;
+                    debug_assert!(hdr.p == hdr0.p && hdr.shape == hdr0.shape);
+                    done |= 1u64 << k;
+                    vks[run] = *win[k].0.as_bytes();
+                    hdrs[run] = hdr;
+                    sigs[run] = next_sig;
+                    run += 1;
+                }
                 if !verify_parsed_same_key_batch(&vks[..run], &hdrs[..run], &sigs[..run], ctx, msg) {
                     return Err(VerifyError::InvalidSignature);
                 }
-            } else if !verify_parsed(&vks[0], &hdr0, ctx, msg, sig0) {
-                return Err(VerifyError::InvalidSignature);
             }
-            i += run;
         }
         return Ok(());
     }

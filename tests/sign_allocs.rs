@@ -72,9 +72,23 @@ fn steady_state_host_sign_and_verify_batch_allocate_no_internal_scratch() {
     assert_eq!(sign_allocs, 1, "steady-state sign must allocate only the returned Signature");
     assert!(vk.verify(ctx, msg, sig.as_bytes()).is_ok());
 
-    // `verify_batch` across >16 signatures must allocate zero heap memory.
+    // `verify_batch` across >16 signatures (both contiguous and non-contiguous interleaved keys)
+    // must allocate zero heap memory.
     let items = [(vk, sig.as_bytes().as_slice()); 20];
     let (verify_allocs, res) = count_allocs(|| verify_batch(&items, ctx, msg));
     assert_eq!(res, Ok(()));
     assert_eq!(verify_allocs, 0, "verify_batch must perform zero heap allocations");
+
+    let sk2 = SigningKey::from_seed(&[0x44u8; 32]);
+    let vk2 = sk2.verifying_key();
+    let sig2 = sk2.sign_deterministic_kat(&[0x55u8; 32], ctx, msg);
+    let mut interleaved = [(vk, sig.as_bytes().as_slice()); 20];
+    for (i, slot) in interleaved.iter_mut().enumerate() {
+        if i % 2 == 1 {
+            *slot = (vk2, sig2.as_bytes().as_slice());
+        }
+    }
+    let (interleaved_allocs, res2) = count_allocs(|| verify_batch(&interleaved, ctx, msg));
+    assert_eq!(res2, Ok(()));
+    assert_eq!(interleaved_allocs, 0, "non-contiguous verify_batch must perform zero heap allocations");
 }

@@ -377,3 +377,43 @@ fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers()
         assert_eq!(verify_batch(&wrong_vk, ctx, msg), Err(VerifyError::InvalidSignature), "batched same-key verify must reject wrong vk in run");
     }
 }
+
+#[test]
+fn verify_batch_noncontiguous_interleaved_window_boundary_and_tampers() {
+    use blincs::SigningKey;
+
+    let sk1 = SigningKey::from_seed(&[0x41u8; 32]);
+    let sk2 = SigningKey::from_seed(&[0x42u8; 32]);
+    let vk1 = sk1.verifying_key();
+    let vk2 = sk2.verifying_key();
+    let ctx = b"BLINCS-noncontig-batch-test";
+
+    for msg in [b"short-digest-32-bytes-0123456789".as_slice(), &[0x5Au8; 1024]] {
+        let sigs1: Vec<_> = (0u8..33).map(|i| sk1.sign_deterministic_kat(&[i.wrapping_mul(17).wrapping_add(1); 32], ctx, msg)).collect();
+        let sigs2: Vec<_> = (0u8..4).map(|i| sk2.sign_deterministic_kat(&[i.wrapping_mul(29).wrapping_add(3); 32], ctx, msg)).collect();
+
+        // Non-contiguous interleaved batch crossing the 64-item grouping window boundary (66 items
+        // alternating 2 keys with distinct salts): every non-contiguous peer must be verified and
+        // single-bit tampers / wrong VKs in interior, peer, and post-boundary slots must fail.
+        let mut interleaved: Vec<_> = Vec::with_capacity(66);
+        for i in 0..33 {
+            interleaved.push((vk1, sigs1[i].as_bytes().as_slice()));
+            interleaved.push((vk2, sigs2[i % sigs2.len()].as_bytes().as_slice()));
+        }
+        assert_eq!(verify_batch(&interleaved, ctx, msg), Ok(()), "non-contiguous interleaved batch must pass");
+        for bad_slot in [1usize, 2, 17, 62, 63, 64, 65] {
+            let mut tampered = interleaved[bad_slot].1.to_vec();
+            tampered[100] ^= 0x01;
+            let mut bad = interleaved.clone();
+            bad[bad_slot].1 = tampered.as_slice();
+            assert_eq!(verify_batch(&bad, ctx, msg), Err(VerifyError::InvalidSignature), "non-contiguous verify_batch must reject tampered slot={bad_slot}");
+            let mut swapped = interleaved.clone();
+            swapped[bad_slot].0 = if bad_slot % 2 == 0 { vk2 } else { vk1 };
+            assert_eq!(
+                verify_batch(&swapped, ctx, msg),
+                Err(VerifyError::InvalidSignature),
+                "non-contiguous verify_batch must reject mismatched vk at slot={bad_slot}"
+            );
+        }
+    }
+}
