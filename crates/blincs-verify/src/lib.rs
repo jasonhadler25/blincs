@@ -6,8 +6,8 @@
 //!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`), with canonical 39-character
 //!   lowercase unpadded RFC 4648 Base32 encoding.
 //! - **Unified wire verifier:** verifies every valid Option 3 + Design X signature across
-//!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (both `has_e_hi = 0` shapes such as
-//!   `[10, 10, 14]` at `5,972 B` / `515` Verify calls and `has_e_hi = 1` / `H <= 46` shapes),
+//!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (fixed `68 B` header; e.g., `[10, 10, 14]`
+//!   at `5,972 B` / `515` Verify calls or `[8, 26]` at `4,948 B` / `405` Verify calls),
 //!   with staged upfront header validation before hashing the message.
 //! - **Context framing:** explicit `0..=255`-byte `ctx` framed as `0x00 || u8(|ctx|) || ctx || M`.
 //!
@@ -70,7 +70,7 @@ impl core::error::Error for InvalidVerifyingKey {}
 pub enum VerifyError {
     /// Context length exceeded `255` bytes.
     ContextTooLong,
-    /// Signature header (`shape4`, `e_hi`, or byte length) is malformed.
+    /// Signature header (`shape4` or byte length) is malformed.
     InvalidHeader,
     /// Reconstructed verifying-key commitment `H_VK` did not match `VerifyingKey`.
     InvalidSignature,
@@ -136,7 +136,7 @@ impl VerifyingKey {
         let hdr = verify_core::parse_and_validate_header(signature).ok_or(VerifyError::InvalidHeader)?;
         verify_core::ensure_init();
         let pub_th = Compressor::new(Mode::Keyed(&hdr.p)).on_this_core();
-        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr.r, hdr.shape, hdr.e_hi);
+        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr.r, hdr.shape);
         let hasher = verify_core::framed_hasher::<0>(&k_msg, ctx, None);
         Ok(Verifier { vk: self.0, hdr, pub_th, hasher, signature })
     }

@@ -302,7 +302,7 @@ mod tests {
         let msg = b"BLINCS vNext Option 3 Volatile [10,10,14] canonical KAT";
         let mut sk = CompactSigningKey::from_seed(&seed);
         let prep = prepare_sign_slice(&sk.sk, &sk.vk, &opt_rand, ctx, msg);
-        let (_, j) = parse_selector(&prep.x, Shape::VOLATILE_10_10_14, 0);
+        let (_, j) = parse_selector(&prep.x, Shape::VOLATILE_10_10_14);
         let leaf2 = (j >> (VOL_H0 + VOL_H1)) as usize;
         let sub_idx = leaf2 >> COMPACT_CACHE_MIN_H;
         // Corrupt the active h=7 pruned-subtree slot to trigger fail-stop abort.

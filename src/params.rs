@@ -1,5 +1,5 @@
 //! Canonical Volatile `[10, 10, 14]` protocol parameters and `SecretKey`
-//! (strictly Volatile side: `has_e_hi = false`; unified verifier in `blincs-verify` handles all shapes).
+//! (strictly Volatile side; unified fixed-header verifier in `blincs-verify` handles all shapes).
 
 use blake3_servil_core::Mode;
 use blake3_servil_core::throughput::Compressor;

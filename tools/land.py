@@ -27,8 +27,8 @@ sys.path.insert(0, os.path.join(ROOT, "reference"))
 import blake3  # noqa: E402
 
 KAT_PATH = os.path.join(ROOT, "test_vectors", "blincs_opt3_designx_kat.json")
-KAT_SHA256 = "e63e05ef1d03bc8feaf806f274f61339d0d294f7ad42f15fba8f23c01cbd3f03"
-KAT_BLAKE3 = "02dbcf456aca0dd5a9f349024827dae2b47831387d4009e1fabb91a57475971a"
+KAT_SHA256 = "2a82b85a0f5002a6d897308a79f1e3a4094b88ffd69e4e372333c8ae6e4ce63f"
+KAT_BLAKE3 = "a41394c5ae391581e2c3c31063cb898540f923a15f149e495ae0f7377943dd6a"
 
 
 def fail(msg):
@@ -84,7 +84,7 @@ def main():
 
     run("BLAKE3 official test vectors (Python)", [sys.executable, "reference/blake3.py"])
     check_kat_digests()
-    run("BLINCS Option 3 + Design X canonical KAT + 12 negative cases (Python)", [sys.executable, "reference/blincs.py", "--verify-kat", "test_vectors/blincs_opt3_designx_kat.json"])
+    run("BLINCS Option 3 + Design X canonical KAT + 18 negative cases (Python)", [sys.executable, "reference/blincs.py", "--verify-kat", "test_vectors/blincs_opt3_designx_kat.json"])
     run("Static domain separation & SecretKey boundary", [sys.executable, "tools/domain_sep.py"])
 
     if not args.skip_rust:

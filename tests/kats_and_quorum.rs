@@ -1,4 +1,6 @@
-use blincs_verify::__internal::{InvalidShape, Shape};
+use blake3_servil_core::Mode;
+use blake3_servil_core::throughput::Compressor;
+use blincs_verify::__internal::{InvalidShape, Shape, derive_k_msg, ensure_init};
 #[cfg(feature = "std")]
 use blincs_verify::quorum::verify_quorum;
 use blincs_verify::quorum::{IndexedSignature, QuorumError, Threshold, WeightedKey, verify_batch, verify_quorum_no_alloc};
@@ -94,13 +96,22 @@ fn verify_all_six_canonical_option3_designx_kats_slice_and_stream() {
 
 #[test]
 fn shape4_and_header_upfront_negative_controls() {
+    ensure_init();
     assert_eq!(Shape::from_bytes(0x0000_0000u32.to_le_bytes()), Err(InvalidShape::UnsupportedVersion(0)));
     assert_eq!(Shape::from_bytes(0x1000_0000u32.to_le_bytes()), Err(InvalidShape::UnsupportedVersion(2)));
-    assert_eq!(Shape::new(&[4, 3], false), Err(InvalidShape::InvalidTotalHeight(7)));
-    assert_eq!(Shape::new(&[20, 20, 7], false), Err(InvalidShape::InvalidTotalHeight(47)));
-    assert_eq!(Shape::new(&[41], false), Err(InvalidShape::InvalidLayerHeight));
-    assert_eq!(Shape::from_bytes(0x0c00_0d49u32.to_le_bytes()), Err(InvalidShape::InvalidEHiGeometry));
-    assert_eq!(Shape::from_bytes(0x0c03_8a2au32.to_le_bytes()), Err(InvalidShape::InvalidEHiGeometry));
+    assert_eq!(Shape::new(&[4, 3]), Err(InvalidShape::InvalidTotalHeight(7)));
+    assert_eq!(Shape::new(&[20, 20, 7]), Err(InvalidShape::InvalidTotalHeight(47)));
+    assert_eq!(Shape::new(&[41]), Err(InvalidShape::InvalidLayerHeight));
+    // Bit 26 (retired has_e_hi) is reserved-zero for every geometry, including previously valid H=40/46 shapes.
+    for raw_u32 in [0x0c00_0d49u32, 0x0c03_8a2au32, 0x0c03_884au32, 0x0ca2_494bu32] {
+        assert_eq!(Shape::from_bytes(raw_u32.to_le_bytes()), Err(InvalidShape::ReservedBits));
+    }
+    // Single-layer d=1 and Static TopCache d=2 shapes are valid with fixed 68 B headers.
+    let s_d1 = Shape::new(&[20]).unwrap();
+    assert_eq!((s_d1.header_len(), s_d1.sig_len()), (68, 3_700));
+    let s_top = Shape::new(&[8, 26]).unwrap();
+    assert_eq!((s_top.header_len(), s_top.sig_len()), (68, 4_948));
+
     assert!(VerifyingKey::from_base32("uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6pprb").is_err());
     assert!(VerifyingKey::from_base32("UOHV3OFCQFX4IV6YYTDDNOPK3XNSGI5B7V6PPRA").is_err());
     assert_eq!(VerifyingKey::try_from(&[0u8; 23][..]), Err(InvalidVerifyingKey));
@@ -110,10 +121,34 @@ fn shape4_and_header_upfront_negative_controls() {
     let k = &kats[5];
     let vk = VerifyingKey::from_bytes(k.vk);
     assert_eq!(vk.verify(&[0u8; 256], &k.msg, &k.sig), Err(VerifyError::ContextTooLong));
+
+    // Legacy 72 B extended-header signature with bit 26 set must fail upfront as InvalidHeader.
     let k40 = &kats[3];
-    let mut bad_ehi = k40.sig.clone();
-    bad_ehi[4..8].copy_from_slice(&512u32.to_le_bytes());
-    assert_eq!(VerifyingKey::from_bytes(k40.vk).verify(&k40.ctx, &k40.msg, &bad_ehi), Err(VerifyError::InvalidHeader));
+    let mut bad_bit26 = Vec::with_capacity(k40.sig.len() + 4);
+    bad_bit26.extend_from_slice(&[k40.sig[0], k40.sig[1], k40.sig[2], k40.sig[3] | 0x04]);
+    bad_bit26.extend_from_slice(&0u32.to_le_bytes());
+    bad_bit26.extend_from_slice(&k40.sig[4..]);
+    assert_eq!(VerifyingKey::from_bytes(k40.vk).verify(&k40.ctx, &k40.msg, &bad_bit26), Err(VerifyError::InvalidHeader));
+
+    // Clean-sheet 60-byte K_MSG binds full R[0..32] || VK[0..24] || shape4 at T_K_MSG.
+    let p = [0x11u8; 32];
+    let mut r = [0u8; 32];
+    for (i, b) in r.iter_mut().enumerate() {
+        *b = 0x20u8.wrapping_add(i as u8);
+    }
+    let vk_raw = [0x33u8; 24];
+    let shape = Shape::VOLATILE_10_10_14;
+    let pub_th = Compressor::new(Mode::Keyed(&p)).on_this_core();
+    let mut expected60 = [0u8; 60];
+    expected60[0..32].copy_from_slice(&r);
+    expected60[32..56].copy_from_slice(&vk_raw);
+    expected60[56..60].copy_from_slice(&shape.to_bytes());
+    const T_K_MSG: u64 = (1u64 << 54) | (5u64 << 51) | (0xCu64 << 47);
+    let expected = *pub_th.compress_at(&expected60, T_K_MSG).as_bytes();
+    assert_eq!(derive_k_msg(&pub_th, &vk_raw, &r, shape), expected, "derive_k_msg must hash exact 60-byte input");
+    let mut r_tail_flipped = r;
+    r_tail_flipped[31] ^= 0x01;
+    assert_ne!(derive_k_msg(&pub_th, &vk_raw, &r_tail_flipped, shape), expected, "derive_k_msg must bind R[28..32] (no R-grinding notch)");
 }
 
 #[test]

@@ -366,15 +366,13 @@ pub fn verify_batch(items: &[(VerifyingKey, &[u8])], ctx: &[u8], msg: &[u8]) -> 
                 done |= 1u64 << j;
                 let sig0 = win[j].1;
                 let hdr0 = parse_and_validate_header(sig0).ok_or(VerifyError::InvalidHeader)?;
-                let hdr_len = hdr0.shape.header_len();
-                let p_off = hdr_len - 64;
                 // Find the first matching unvisited peer before initializing stack batch arrays.
                 let first_peer = ((j + 1)..win.len()).find(|&k| {
                     if (done & (1u64 << k)) != 0 {
                         return false;
                     }
                     let s = win[k].1;
-                    s.len() == sig0.len() && s[0..4] == sig0[0..4] && s[p_off..p_off + 32] == sig0[p_off..p_off + 32]
+                    s.len() == sig0.len() && s[0..36] == sig0[0..36]
                 });
                 let Some(peer) = first_peer else {
                     if !verify_parsed(win[j].0.as_bytes(), &hdr0, ctx, msg, sig0) {
@@ -401,7 +399,7 @@ pub fn verify_batch(items: &[(VerifyingKey, &[u8])], ctx: &[u8], msg: &[u8]) -> 
                         continue;
                     }
                     let next_sig = win[k].1;
-                    if next_sig.len() != sig0.len() || next_sig[0..4] != sig0[0..4] || next_sig[p_off..p_off + 32] != sig0[p_off..p_off + 32] {
+                    if next_sig.len() != sig0.len() || next_sig[0..36] != sig0[0..36] {
                         continue;
                     }
                     let hdr = parse_and_validate_header(next_sig).ok_or(VerifyError::InvalidHeader)?;

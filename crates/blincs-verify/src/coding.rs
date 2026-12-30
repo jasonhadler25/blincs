@@ -4,10 +4,9 @@
 use crate::shape::{FORS_K, N, Shape, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, WOTS_LEN, WOTS_VERIFY_SUM};
 
 /// Parse 32-byte digest `X` into 11 byte-aligned 12-bit FORS indices `x[0..11]` and the
-/// hypertree slot `J in 0..2^H` (`e_hi` must already be validated `< shape.e_hi_limit()`).
+/// hypertree slot `J in 0..2^H`.
 #[inline]
-pub fn parse_selector(x: &[u8; 32], shape: Shape, e_hi: u32) -> ([u16; FORS_K], u64) {
-    debug_assert!(e_hi < shape.e_hi_limit());
+pub fn parse_selector(x: &[u8; 32], shape: Shape) -> ([u16; FORS_K], u64) {
     let mut fors = [0u16; FORS_K];
     let mut i = 0usize;
     while i < FORS_K {
@@ -15,10 +14,8 @@ pub fn parse_selector(x: &[u8; 32], shape: Shape, e_hi: u32) -> ([u16; FORS_K], 
         fors[i] = raw & 0x0FFF;
         i += 1;
     }
-    let lo_bits = shape.lo_bits();
     let raw_j = u64::from_le_bytes([x[24], x[25], x[26], x[27], x[28], x[29], x[30], x[31]]);
-    let j_lo = raw_j & ((1u64 << lo_bits) - 1);
-    let j = (u64::from(e_hi) << lo_bits) | j_lo;
+    let j = raw_j & ((1u64 << shape.total_height()) - 1);
     (fors, j)
 }
 

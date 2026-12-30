@@ -79,16 +79,14 @@ pub fn compress_at_16(th: &Compressor, input: &[u8], counter: u64) -> [u8; N] {
 #[derive(Clone, Copy, Debug)]
 pub struct ParsedHeader {
     pub shape: Shape,
-    pub e_hi: u32,
     pub p: [u8; KEY_LEN],
     pub r: [u8; SALT_LEN],
 }
 
 /// Staged upfront header check per BLINCS Option 3 spec:
 /// 1. `sig.len() >= 68`
-/// 2. valid `shape4` (`ver = 1`, `d in 1..=4`, `h_l in 1..=40`, `8 <= H <= 46`, canonical `has_e_hi`)
-/// 3. exact `sig.len() == shape.sig_len()` (which enforces `sig.len() >= 72` when `has_e_hi`)
-/// 4. when `has_e_hi`, canonical `e_hi < 2^(H - h_0 - 13)` (else `e_hi = 0`)
+/// 2. valid `shape4` (`ver = 1`, bit 26 reserved-zero, `d in 1..=4`, `h_l in 1..=40`, `8 <= H <= 46`)
+/// 3. exact `sig.len() == shape.sig_len()`
 #[inline]
 pub fn parse_and_validate_header(sig: &[u8]) -> Option<ParsedHeader> {
     if sig.len() < BASE_HEADER_LEN {
@@ -99,31 +97,20 @@ pub fn parse_and_validate_header(sig: &[u8]) -> Option<ParsedHeader> {
     if sig.len() != shape.sig_len() {
         return None;
     }
-    let hdr_len = shape.header_len();
-    let e_hi = if shape.has_e_hi() {
-        let e = u32::from_le_bytes([sig[4], sig[5], sig[6], sig[7]]);
-        if e >= shape.e_hi_limit() {
-            return None;
-        }
-        e
-    } else {
-        0
-    };
     let mut p = [0u8; KEY_LEN];
     let mut r = [0u8; SALT_LEN];
-    p.copy_from_slice(&sig[hdr_len - 64..hdr_len - 32]);
-    r.copy_from_slice(&sig[hdr_len - 32..hdr_len]);
-    Some(ParsedHeader { shape, e_hi, p, r })
+    p.copy_from_slice(&sig[4..36]);
+    r.copy_from_slice(&sig[36..68]);
+    Some(ParsedHeader { shape, p, r })
 }
 
-/// Compute `K_MSG = thash(P, R[0..28] || VK[0..24] || shape4 || u32le(e_hi), t_kdf(0xC, 0), 32)` (60 B).
+/// Compute `K_MSG = thash(P, R[0..32] || VK[0..24] || shape4, t_kdf(0xC, 0), 32)` (60 B).
 #[inline]
-pub fn derive_k_msg(pub_th: &Compressor, vk: &[u8; VERIFYING_KEY_LEN], r: &[u8; SALT_LEN], shape: Shape, e_hi: u32) -> [u8; KEY_LEN] {
+pub fn derive_k_msg(pub_th: &Compressor, vk: &[u8; VERIFYING_KEY_LEN], r: &[u8; SALT_LEN], shape: Shape) -> [u8; KEY_LEN] {
     let mut msg60 = [0u8; 60];
-    msg60[0..28].copy_from_slice(&r[0..28]);
-    msg60[28..52].copy_from_slice(vk);
-    msg60[52..56].copy_from_slice(&shape.to_bytes());
-    msg60[56..60].copy_from_slice(&e_hi.to_le_bytes());
+    msg60[0..32].copy_from_slice(r);
+    msg60[32..56].copy_from_slice(vk);
+    msg60[56..60].copy_from_slice(&shape.to_bytes());
     *pub_th.compress_at(&msg60, T_K_MSG).as_bytes()
 }
 
@@ -441,8 +428,8 @@ fn wots_verify_pk(sc: &mut VerifyScratch, pub_th: &Compressor, digest: &[u8; N],
 /// Caller must already have validated `hdr` via [`parse_and_validate_header`] and initialized
 /// `blake3-servil-core`.
 pub fn reconstruct_root_from_x(pub_th: &Compressor, hdr: &ParsedHeader, x: &[u8; 32], sig: &[u8]) -> [u8; N] {
-    let (xs, j) = parse_selector(x, hdr.shape, hdr.e_hi);
-    let mut off = hdr.shape.header_len();
+    let (xs, j) = parse_selector(x, hdr.shape);
+    let mut off = BASE_HEADER_LEN;
 
     // 1. Unified binary FORS F2(11 x 2^12), level-major wire order (11 leaves + 12 levels x 11).
     let mut leaves_in = [[0u8; N]; FORS_K];
@@ -508,7 +495,7 @@ pub fn reconstruct_root_from_x(pub_th: &Compressor, hdr: &ParsedHeader, x: &[u8;
 /// Full `VerifyCore(VK, hdr, X, sig) -> bool`: reconstructs the candidate top-layer Merkle root
 /// from pre-derived selector digest `x` and checks the 24-byte `H_VK` commitment in constant time.
 ///
-/// Callers are responsible for deriving `x` from `(P, VK, R, shape4, e_hi, ctxFrame(ctx, M))`;
+/// Callers are responsible for deriving `x` from `(P, VK, R, shape4, ctxFrame(ctx, M))`;
 /// this function checks signature reconstruction and verifying-key commitment from `x` rather than
 /// re-hashing the raw message.
 #[inline]
@@ -522,7 +509,7 @@ pub fn verify_core_from_x(pub_th: &Compressor, vk: &[u8; VERIFYING_KEY_LEN], hdr
 #[inline]
 pub fn verify_parsed(vk: &[u8; VERIFYING_KEY_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let pub_th = Compressor::new(Mode::Keyed(&hdr.p)).on_this_core();
-    let k_msg = derive_k_msg(&pub_th, vk, &hdr.r, hdr.shape, hdr.e_hi);
+    let k_msg = derive_k_msg(&pub_th, vk, &hdr.r, hdr.shape);
     let d_msg = hash_framed_slice::<0>(&k_msg, ctx, msg);
     let x = derive_x(&pub_th, &d_msg, &hdr.r);
     verify_core_from_x(&pub_th, vk, hdr, &x, sig)
@@ -592,7 +579,7 @@ pub(crate) fn verify_parsed_same_key_batch(vks: &[[u8; VERIFYING_KEY_LEN]], hdrs
     // 1. K_MSG derivation (`b` 60-byte compressions; `compress_many_at` requires 16/32/64 B).
     let mut k_msgs = [[0u8; KEY_LEN]; VERIFY_BATCH_CAP];
     for k in 0..b {
-        k_msgs[k] = derive_k_msg(&pub_th, &vks[k], &hdrs[k].r, shape, hdrs[k].e_hi);
+        k_msgs[k] = derive_k_msg(&pub_th, &vks[k], &hdrs[k].r, shape);
     }
 
     // 2. Batched D_MSG (single-block multi-key SIMD when framed <= 64 B, else keyed tree hash).
@@ -625,11 +612,11 @@ pub(crate) fn verify_parsed_same_key_batch(vks: &[[u8; VERIFYING_KEY_LEN]], hdrs
     let mut idx = [[0u16; FORS_K]; VERIFY_BATCH_CAP];
     let mut js = [0u64; VERIFY_BATCH_CAP];
     for k in 0..b {
-        let (sel, j) = parse_selector(&xs_raw[k], shape, hdrs[k].e_hi);
+        let (sel, j) = parse_selector(&xs_raw[k], shape);
         idx[k] = sel;
         js[k] = j;
     }
-    let mut off = shape.header_len();
+    let mut off = BASE_HEADER_LEN;
     let total_fors = b * FORS_K;
     let mut leaves_in = [[0u8; N]; FORS_K * VERIFY_BATCH_CAP];
     let mut leaf_ctrs = [0u64; FORS_K * VERIFY_BATCH_CAP];
@@ -894,14 +881,14 @@ mod tests {
     fn verify_parsed_same_key_batch_matches_single_and_rejects_tampers() {
         ensure_init();
         // Compact 1-layer H=8 shape (`sig_len = 68 + 11*13*16 + 1024 + 8*16 = 3508 B`).
-        let shape = Shape::new(&[8], false).unwrap();
+        let shape = Shape::new(&[8]).unwrap();
         let sig_len = shape.sig_len();
         let p = [0x5Au8; KEY_LEN];
         let ctx = b"BLINCS-unit";
 
         // Build `VERIFY_BATCH_CAP` distinct synthetic signatures sharing `(p, shape)` with exact valid VKs.
         let mut sig_bufs = [[0u8; 3508]; VERIFY_BATCH_CAP];
-        let mut hdrs = [ParsedHeader { shape, e_hi: 0, p, r: [0u8; SALT_LEN] }; VERIFY_BATCH_CAP];
+        let mut hdrs = [ParsedHeader { shape, p, r: [0u8; SALT_LEN] }; VERIFY_BATCH_CAP];
         for (k, (buf, hdr)) in sig_bufs.iter_mut().zip(hdrs.iter_mut()).enumerate() {
             assert_eq!(buf.len(), sig_len);
             buf[0..4].copy_from_slice(&shape.to_bytes());

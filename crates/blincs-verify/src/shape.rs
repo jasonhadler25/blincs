@@ -39,10 +39,8 @@ pub const MAX_LAYER_HEIGHT: u8 = 40;
 pub const MIN_TOTAL_HEIGHT: u8 = 8;
 /// Maximum total hypertree height (`H <= 46`).
 pub const MAX_TOTAL_HEIGHT: u8 = 46;
-/// Minimum signature header length (`shape4(4) || P(32) || R(32)` = `68` B).
+/// Fixed signature header length (`shape4(4) || P(32) || R(32)` = `68` B).
 pub const BASE_HEADER_LEN: usize = 68;
-/// Extended signature header length (`shape4(4) || e_hi(4) || P(32) || R(32)` = `72` B).
-pub const EXT_HEADER_LEN: usize = 72;
 /// Canonical Volatile `[10, 10, 14]` signature wire length (`68 + 2288 + 3*1024 + 34*16 = 5,972` B).
 pub const VOLATILE_SIG_LEN: usize = 5_972;
 
@@ -139,8 +137,8 @@ pub enum InvalidShape {
     InvalidLayerHeight,
     /// Total height `H = sum(h_l)` is outside `8..=46`.
     InvalidTotalHeight(u8),
-    /// `has_e_hi = 1` requires `h_0 >= 18` and `H > h_0 + 13` (guaranteeing a `>= 31`-bit shield).
-    InvalidEHiGeometry,
+    /// Reserved bit 26 of `shape4` is non-zero.
+    ReservedBits,
 }
 
 impl core::fmt::Display for InvalidShape {
@@ -150,7 +148,7 @@ impl core::fmt::Display for InvalidShape {
             Self::InvalidLayers => f.write_str("invalid BLINCS hypertree layer count or nonzero trailing height"),
             Self::InvalidLayerHeight => f.write_str("BLINCS layer height must be in 1..=40"),
             Self::InvalidTotalHeight(h) => write!(f, "BLINCS total height {h} outside 8..=46"),
-            Self::InvalidEHiGeometry => f.write_str("has_e_hi=1 requires h_0 >= 18 and H > h_0 + 13"),
+            Self::ReservedBits => f.write_str("BLINCS shape4 reserved bit 26 must be zero"),
         }
     }
 }
@@ -164,24 +162,23 @@ pub struct Shape {
     d: u8,
     heights: [u8; MAX_HT_LAYERS],
     total_height: u8,
-    has_e_hi: bool,
 }
 
 impl Shape {
-    /// Canonical Volatile stateless profile: `[10, 10, 14]` (`H = 34`, `has_e_hi = false`,
+    /// Canonical Volatile stateless profile: `[10, 10, 14]` (`H = 34`,
     /// `shape4 = 2a8a0308`, `5,972`-byte signature, `515` short-message Verify calls).
-    pub const VOLATILE_10_10_14: Self = Self::pack_const(&[10, 10, 14], false);
+    pub const VOLATILE_10_10_14: Self = Self::pack_const(&[10, 10, 14]);
 
     /// Const constructor for compile-time validated shapes (panics on invalid geometry).
-    pub const fn pack_const(heights: &[u8], has_e_hi: bool) -> Self {
-        match Self::new(heights, has_e_hi) {
+    pub const fn pack_const(heights: &[u8]) -> Self {
+        match Self::new(heights) {
             Ok(s) => s,
             Err(_) => panic!("invalid BLINCS shape4 geometry"),
         }
     }
 
     /// Shared validation for `Shape::new` and `Shape::from_bytes`.
-    const fn validate_parts(raw: [u8; 4], d: u8, h_arr: [u8; MAX_HT_LAYERS], has_e_hi: bool) -> Result<Self, InvalidShape> {
+    const fn validate_parts(raw: [u8; 4], d: u8, h_arr: [u8; MAX_HT_LAYERS]) -> Result<Self, InvalidShape> {
         let mut total: u16 = 0;
         let mut i = 0usize;
         while i < MAX_HT_LAYERS {
@@ -198,15 +195,11 @@ impl Shape {
         if total < MIN_TOTAL_HEIGHT as u16 || total > MAX_TOTAL_HEIGHT as u16 {
             return Err(InvalidShape::InvalidTotalHeight(total as u8));
         }
-        let total_height = total as u8;
-        if has_e_hi && (h_arr[0] < 18 || total_height <= h_arr[0] + 13) {
-            return Err(InvalidShape::InvalidEHiGeometry);
-        }
-        Ok(Self { raw, d, heights: h_arr, total_height, has_e_hi })
+        Ok(Self { raw, d, heights: h_arr, total_height: total as u8 })
     }
 
     /// Construct and validate a pure-geometry Option 3 `Shape`.
-    pub const fn new(heights: &[u8], has_e_hi: bool) -> Result<Self, InvalidShape> {
+    pub const fn new(heights: &[u8]) -> Result<Self, InvalidShape> {
         if heights.is_empty() || heights.len() > MAX_HT_LAYERS {
             return Err(InvalidShape::InvalidLayers);
         }
@@ -217,14 +210,9 @@ impl Shape {
             h_arr[i] = heights[i];
             i += 1;
         }
-        let v: u32 = (1u32 << 27)
-            | ((has_e_hi as u32) << 26)
-            | ((h_arr[3] as u32) << 20)
-            | ((h_arr[2] as u32) << 14)
-            | ((h_arr[1] as u32) << 8)
-            | ((h_arr[0] as u32) << 2)
-            | ((d - 1) as u32);
-        Self::validate_parts(v.to_le_bytes(), d, h_arr, has_e_hi)
+        let v: u32 =
+            (1u32 << 27) | ((h_arr[3] as u32) << 20) | ((h_arr[2] as u32) << 14) | ((h_arr[1] as u32) << 8) | ((h_arr[0] as u32) << 2) | ((d - 1) as u32);
+        Self::validate_parts(v.to_le_bytes(), d, h_arr)
     }
 
     /// Decode and strictly validate a 4-byte little-endian `shape4` header.
@@ -235,10 +223,12 @@ impl Shape {
         if ver != 1 {
             return Err(InvalidShape::UnsupportedVersion(ver));
         }
-        let has_e_hi = ((v >> 26) & 1) != 0;
+        if ((v >> 26) & 1) != 0 {
+            return Err(InvalidShape::ReservedBits);
+        }
         let d = ((v & 3) + 1) as u8;
         let h_arr = [((v >> 2) & 0x3f) as u8, ((v >> 8) & 0x3f) as u8, ((v >> 14) & 0x3f) as u8, ((v >> 20) & 0x3f) as u8];
-        Self::validate_parts(raw, d, h_arr, has_e_hi)
+        Self::validate_parts(raw, d, h_arr)
     }
 
     /// Canonical 4-byte little-endian wire encoding of `shape4`.
@@ -271,40 +261,16 @@ impl Shape {
         self.total_height
     }
 
-    /// Whether signatures carry an explicit 4-byte `e_hi` field at `sig[4..8]`.
-    #[inline(always)]
-    pub const fn has_e_hi(self) -> bool {
-        self.has_e_hi
-    }
-
-    /// Header byte length (`72` when `has_e_hi`, `68` otherwise).
+    /// Fixed wire header byte length (`68` B: `shape4(4) || P(32) || R(32)`).
     #[inline(always)]
     pub const fn header_len(self) -> usize {
-        if self.has_e_hi { EXT_HEADER_LEN } else { BASE_HEADER_LEN }
+        BASE_HEADER_LEN
     }
 
     /// Exact wire length in bytes of every valid signature for this shape.
     #[inline(always)]
     pub const fn sig_len(self) -> usize {
-        self.header_len() + FORS_SECTION_LEN + (self.d as usize) * WOTS_LAYER_LEN + (self.total_height as usize) * N
-    }
-
-    /// Number of upper bits carried in `e_hi` (`0` when `has_e_hi == false`, `1..=15` otherwise).
-    #[inline(always)]
-    pub const fn rem_hi(self) -> u8 {
-        if self.has_e_hi { self.total_height - self.heights[0] - 13 } else { 0 }
-    }
-
-    /// Number of low bits extracted from `X[24..32]` for hypertree slot `J`.
-    #[inline(always)]
-    pub const fn lo_bits(self) -> u8 {
-        self.total_height - self.rem_hi()
-    }
-
-    /// Exclusive upper bound on canonical `e_hi` (`1` when `has_e_hi == false`, else `1 << rem_hi`).
-    #[inline(always)]
-    pub const fn e_hi_limit(self) -> u32 {
-        1u32 << self.rem_hi()
+        BASE_HEADER_LEN + FORS_SECTION_LEN + (self.d as usize) * WOTS_LAYER_LEN + (self.total_height as usize) * N
     }
 }
 
@@ -312,7 +278,7 @@ const _: () = {
     let v = Shape::VOLATILE_10_10_14;
     assert!(v.raw[0] == 0x2a && v.raw[1] == 0x8a && v.raw[2] == 0x03 && v.raw[3] == 0x08);
     assert!(v.sig_len() == VOLATILE_SIG_LEN && VOLATILE_SIG_LEN == 5_972);
-    assert!(v.total_height() == 34 && !v.has_e_hi() && v.lo_bits() == 34 && v.rem_hi() == 0);
+    assert!(v.total_height() == 34 && v.header_len() == BASE_HEADER_LEN);
     // All H <= 40 tweaks stay strictly < 2^58 (100% compatible with stock BLAKE3 OutputReader::set_position).
     let max40 = M40;
     assert!(t_wots_chain(3, max40, 63, 3) < (1u64 << 58));

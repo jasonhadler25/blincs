@@ -2,7 +2,7 @@
 //! (Option 3 + Design X, `SLINCS[BLAKE3]`) with generic weighted-threshold quorum and batch
 //! verification ([`quorum`]).
 //!
-//! **Scope:** Strictly Volatile-side signer (`has_e_hi = false`, zero on-disk signing-state WAL),
+//! **Scope:** Strictly Volatile-side signer (zero on-disk signing-state WAL),
 //! paired with the unified standalone `#![no_std]` `#![forbid(unsafe_code)]` verifier
 //! [`blincs_verify`] that verifies all valid Option 3 + Design X wire signatures across
 //! `8 <= H <= 46`.
@@ -155,7 +155,7 @@ pub(crate) fn assemble_and_verify_sig(
 ) {
     let shape = Shape::VOLATILE_10_10_14;
     let mut write_once = |buf: &mut [u8; VOLATILE_SIG_LEN]| {
-        let (fors_idx, j) = parse_selector(x, shape, 0);
+        let (fors_idx, j) = parse_selector(x, shape);
         buf[0..4].copy_from_slice(&shape.to_bytes());
         buf[4..36].copy_from_slice(sk.public_seed());
         buf[36..68].copy_from_slice(r);

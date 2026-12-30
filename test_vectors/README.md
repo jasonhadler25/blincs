@@ -13,6 +13,6 @@ All 6 vectors in `blincs_opt3_designx_kat.json` are checked across:
 
 ## `blincs_opt3_designx_kat.json`
 
-- **SHA-256:** `e63e05ef1d03bc8feaf806f274f61339d0d294f7ad42f15fba8f23c01cbd3f03`
-- **BLAKE3:**  `02dbcf456aca0dd5a9f349024827dae2b47831387d4009e1fabb91a57475971a`
-- **Vectors (6):** `[4, 4]`, `[4, 4, 4]`, `[18, 14]`, `[18, 8, 14]` (`H = 40`), `[18, 14, 14]` (`H = 46`, `t[63:58]` overflow bits), and canonical Volatile `[10, 10, 14]` (`H = 34`, `5,972 B`), plus negative tamper controls in `reference/blincs.py` and `tests/kats_and_quorum.rs`.
+- **SHA-256:** `2a82b85a0f5002a6d897308a79f1e3a4094b88ffd69e4e372333c8ae6e4ce63f`
+- **BLAKE3:**  `a41394c5ae391581e2c3c31063cb898540f923a15f149e495ae0f7377943dd6a`
+- **Vectors (6):** `[4, 4]`, `[4, 4, 4]`, `[18, 13]` (`H = 31`), `[18, 8, 14]` (`H = 40`), `[18, 9, 9, 10]` (`H = 46`, `t[63:58]` overflow bits), and canonical Volatile `[10, 10, 14]` (`H = 34`, `5,972 B`), all with fixed `68 B` headers and `60 B` `K_MSG` derivation (`R[0..32] || VK[0..24] || shape4`), plus negative tamper and reserved-bit controls in `reference/blincs.py` and `tests/kats_and_quorum.rs`.

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Clean-room pure-Python verification oracle for BLINCS (Option 3 + SME2-Contiguous Design X).
 
-Verifies all 6 canonical Option 3 + Design X KAT vectors (H = 8..=46, including has_e_hi=1
-and H=46 hi6 spill bits) plus negative tamper controls.
+Verifies all 6 canonical Option 3 + Design X KAT vectors (fixed 68 B header, H = 8..=46,
+including H=46 hi6 spill bits) plus negative tamper and reserved-bit controls.
 """
 
 import argparse
@@ -69,19 +69,20 @@ def ctx_frame(ctx: bytes, msg: bytes) -> bytes:
 def unpack_shape4(s4: bytes):
     v = struct.unpack("<I", s4)[0]
     ver = (v >> 27) & 0x1F
-    has_e_hi = (v >> 26) & 1
+    if ver != 1:
+        raise ValueError("invalid shape4 version")
+    if (v >> 26) & 1:
+        raise ValueError("reserved shape4 bit 26 set")
     d = (v & 3) + 1
     hs = [(v >> (2 + 6 * i)) & 0x3F for i in range(4)]
-    if ver != 1 or not (1 <= d <= 4):
-        raise ValueError("invalid shape4 version/layers")
+    if not (1 <= d <= 4):
+        raise ValueError("invalid shape4 layers")
     if any(not (1 <= hs[i] <= 40) for i in range(d)) or any(hs[i] != 0 for i in range(d, 4)):
         raise ValueError("invalid shape4 heights")
     H = sum(hs[:d])
     if not (8 <= H <= 46):
         raise ValueError("invalid total height")
-    if has_e_hi and (hs[0] < 18 or H <= hs[0] + 13):
-        raise ValueError("invalid has_e_hi geometry")
-    return d, hs[:d], H, has_e_hi
+    return d, hs[:d], H
 
 
 def comb(x: int, m: int) -> int:
@@ -145,32 +146,22 @@ def verify(vk: bytes, ctx: bytes, msg: bytes, sig: bytes) -> bool:
         return False
     s4 = sig[0:4]
     try:
-        d, hs, H, has_e_hi = unpack_shape4(s4)
+        d, hs, H = unpack_shape4(s4)
     except ValueError:
         return False
-    hdr = 72 if has_e_hi else 68
+    hdr = 68
     if len(sig) != hdr + 2288 + 1024 * d + 16 * H:
         return False
-    if has_e_hi:
-        e_hi = struct.unpack("<I", sig[4:8])[0]
-        rem_hi = H - hs[0] - 13
-        if e_hi >= (1 << rem_hi):
-            return False
-    else:
-        e_hi = 0
-        rem_hi = 0
-    p = sig[hdr - 64 : hdr - 32]
-    r = sig[hdr - 32 : hdr]
+    p = sig[4:36]
+    r = sig[36:68]
     pw = b3.key_words(p)
 
     cf = ctx_frame(ctx, msg)
-    k_msg = thash(pw, r[:28] + vk + s4 + struct.pack("<I", e_hi), t_kdf(0xC, 0), 32)
+    k_msg = thash(pw, r + vk + s4, t_kdf(0xC, 0), 32)
     d_msg = b3.keyed_hash(k_msg, cf)
     X = thash(pw, d_msg + r, t_kdf(0x1, 0), 32)
     xs = [struct.unpack("<H", X[2 * i : 2 * i + 2])[0] & 0x0FFF for i in range(11)]
-    lo_bits = H - rem_hi
-    j_lo = struct.unpack("<Q", X[24:32])[0] & ((1 << lo_bits) - 1)
-    J = (e_hi << lo_bits) | j_lo
+    J = struct.unpack("<Q", X[24:32])[0] & ((1 << H) - 1)
 
     off = hdr
     y = [thash(pw, sig[off + 16 * i : off + 16 * (i + 1)], t_fors(2, J, i, xs[i]), 16) for i in range(11)]
@@ -232,6 +223,11 @@ def main():
             raise SystemExit(f"KAT {k['name']} accepted tampered sig")
         if verify(vk, ctx, msg + b"\x00", sig):
             raise SystemExit(f"KAT {k['name']} accepted tampered msg")
+        # Reserved bit 26 (retired has_e_hi) must always fail closed.
+        bad_bit26 = bytearray(sig)
+        bad_bit26[3] |= 0x04
+        if verify(vk, ctx, msg, bytes(bad_bit26)):
+            raise SystemExit(f"KAT {k['name']} accepted reserved bit 26")
     print(f"Python Option 3 + Design X oracle: {len(kats)}/{len(kats)} KATs + negative controls PASSED!")
 
 

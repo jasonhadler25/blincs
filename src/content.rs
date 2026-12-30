@@ -23,7 +23,7 @@ fn finalize_salt(prf_oc: &Compressor, d_salt: &[u8; 32], opt_rand: &[u8; SALT_LE
     *prf_oc.compress_at(&blk64, T_H_SALT_OUT).as_bytes()
 }
 
-/// Compute `(R, D_msg, X)` in one slice pass (`has_e_hi = false`, `e_hi = 0`).
+/// Compute `(R, D_msg, X)` in one slice pass.
 pub(crate) fn prepare_sign_slice(sk: &SecretKey, vk: &[u8; VERIFYING_KEY_LEN], opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> PreparedMessage {
     assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
     let prf_oc = sk.prf_on_core();
@@ -32,7 +32,7 @@ pub(crate) fn prepare_sign_slice(sk: &SecretKey, vk: &[u8; VERIFYING_KEY_LEN], o
     let r = finalize_salt(&prf_oc, &d_salt, opt_rand);
 
     let pub_oc = sk.pub_on_core();
-    let k_msg = derive_k_msg(&pub_oc, vk, &r, Shape::VOLATILE_10_10_14, 0);
+    let k_msg = derive_k_msg(&pub_oc, vk, &r, Shape::VOLATILE_10_10_14);
     let d_msg = hash_framed_slice::<0>(&k_msg, ctx, message);
     let x = derive_x(&pub_oc, &d_msg, &r);
     PreparedMessage {
@@ -66,7 +66,7 @@ pub(crate) fn prepare_sign_stream<E>(
     let r = finalize_salt(&prf_oc, &d_salt1, opt_rand);
 
     let pub_oc = sk.pub_on_core();
-    let k_msg = derive_k_msg(&pub_oc, vk, &r, Shape::VOLATILE_10_10_14, 0);
+    let k_msg = derive_k_msg(&pub_oc, vk, &r, Shape::VOLATILE_10_10_14);
     let mut h_salt2 = framed_hasher::<8>(&k_in, ctx, Some(len1));
     let mut h_msg = framed_hasher::<0>(&k_msg, ctx, Some(len1));
     let mut len2 = 0u64;
