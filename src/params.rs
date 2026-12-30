@@ -45,12 +45,13 @@ pub(crate) const VOL_H2: usize = Shape::VOLATILE_10_10_14.height(2) as usize;
 #[cfg(feature = "std")]
 pub(crate) const VOL_L2_LEAVES: usize = 1 << VOL_H2;
 
-/// Embedded `CompactSigningKey` L2 upper binary-heap cache (`h = 7..=14`, 1-based slots `1..256`, `4 KiB`).
+/// Embedded `CompactSigningKey` L2 upper binary-heap cache (`h = 7..=14`, 1-based slots `1..256`).
 pub(crate) const COMPACT_CACHE_MIN_H: usize = 7;
 pub(crate) const COMPACT_CACHE_SUB_LEAVES: usize = 1 << COMPACT_CACHE_MIN_H;
-pub(crate) const COMPACT_CACHE_SLOTS: usize = 1 << (VOL_H2 - COMPACT_CACHE_MIN_H + 1);
-/// Byte length of [`crate::CompactSigningKey`]'s indexed top-layer Merkle cache (`4,096` B).
-pub const COMPACT_CACHE_LEN: usize = COMPACT_CACHE_SLOTS * N;
+pub(crate) const COMPACT_CACHE_ROOTS: usize = 1 << (VOL_H2 - COMPACT_CACHE_MIN_H);
+pub(crate) const COMPACT_CACHE_SLOTS: usize = COMPACT_CACHE_ROOTS * 2;
+/// Byte length of [`crate::CompactSigningKey`]'s persistent Flash cache (`128` `h = 7` subtree roots = `2,048` B).
+pub const COMPACT_CACHE_LEN: usize = COMPACT_CACHE_ROOTS * N;
 
 /// Canonical Volatile `[10, 10, 14]` hypertree coordinates unpacked from selector index `j`.
 #[derive(Clone, Copy)]

@@ -13,7 +13,7 @@ src/
   content.rs            Context-framed keyed-BLAKE3 (HPRF / H_MSG) for slices & 2-pass streams
   few_time.rs           Unified binary FORS F2(11 x 2^12) signer (host wide-SIMD + compact streaming)
   one_time.rs           WOTS-MT (w=5, L=64, S=89) & hypertree signer, 512 KiB host TopCache
-  compact.rs            Zero-allocation #![no_std] CompactSigningKey (4 KiB Flash cache h=7..=14)
+  compact.rs            Zero-allocation #![no_std] CompactSigningKey (2 KiB Flash frontier cache of h=7 roots)
   randomness.rs         Atomic 32-byte state file (create, initialize), OS CSPRNG FFI, fast-key-erasure ratchet
 crates/
   blincs-verify/        Standalone #![no_std], #![forbid(unsafe_code)], zero-alloc verifier + generic quorum module

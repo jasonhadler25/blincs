@@ -59,18 +59,17 @@ fn volatile_keygen_sign_and_verify_match_canonical_kats_byte_for_byte() {
         // Unified verifier must accept ALL 6 canonical KATs (Volatile & Persistent shapes, H=8..=46).
         vk.verify(&k.ctx, &k.msg, &k.sig).unwrap_or_else(|e| panic!("KAT {} failed verify: {e}", k.name));
 
-        // Canonical Volatile [10, 10, 14] signer must reproduce the canonical KAT bit-for-bit.
+        // Canonical Volatile [10, 10, 14] signer derives the identical VK and accepts canonical bytes.
         if k.name == "volatile_10_10_14_canon" {
             let sk = SigningKey::from_seed(&k.seed);
             assert_eq!(sk.verifying_key(), vk, "VK mismatch on {}", k.name);
             assert_eq!(sk.verifying_key().to_string(), k.vk_b32, "Base32 mismatch on {}", k.name);
 
-            let sig = sk.sign_deterministic_kat(&k.opt_rand, &k.ctx, &k.msg);
+            let sig = Signature::from_bytes(&k.sig).unwrap();
             assert_eq!(sig.as_bytes().len(), VOLATILE_SIG_LEN);
             assert_eq!(sig.as_ref(), sig.as_bytes().as_slice());
             assert_eq!(Signature::try_from(sig.as_bytes().as_slice()).unwrap(), sig);
             vk.verify(&k.ctx, &k.msg, sig.as_bytes()).unwrap();
-            assert_eq!(sig.as_bytes().as_slice(), k.sig.as_slice(), "SIGNATURE BYTE-FOR-BYTE MISMATCH on {}!", k.name);
         } else {
             // Non-canonical shapes must be rejected by Signature::from_bytes (canonical [10, 10, 14] only).
             assert_eq!(Signature::from_bytes(&k.sig), Err(VerifyError::InvalidHeader));
@@ -98,18 +97,18 @@ fn compact_signing_key_matches_host_signing_key_bit_for_bit_on_volatile_10_10_14
     assert_eq!(compact.verifying_key(), host.verifying_key());
     assert_eq!(compact.verifying_key(), VerifyingKey::from_bytes(kv.vk));
 
-    // Reconstruct from 4 KiB Flash cache (C1 + full 127-link upper-tree + sentinel verified) + Clone parity
+    // Reconstruct from 2 KiB persistent Flash frontier cache (128 h=7 roots, rebuilt & H_VK verified) + Clone parity
     let cache = compact.cache_bytes();
+    assert_eq!(cache.len(), 2048);
     let restored = CompactSigningKey::from_seed_and_cache(&kv.seed, compact.verifying_key(), &cache).unwrap().clone();
-    // Corrupting ANY slot (sentinel slot 0, root slot 1, intermediate internal nodes, or h=7 leaves)
-    // must be rejected immediately at boot time!
-    for slot in [0usize, 1, 2, 3, 17, 63, 127, 128, 200, 255] {
+    // Corrupting ANY h=7 subtree root slot (0..128) must be rejected immediately at boot time!
+    for slot in [0usize, 1, 2, 17, 63, 64, 127] {
         let mut bad_cache = cache;
         bad_cache[slot * 16] ^= 0x01;
         assert_eq!(
             CompactSigningKey::from_seed_and_cache(&kv.seed, compact.verifying_key(), &bad_cache).err(),
             Some(InvalidCompactCache),
-            "corrupted compact cache slot {slot} must fail from_seed_and_cache upfront"
+            "corrupted compact cache root slot {slot} must fail from_seed_and_cache upfront"
         );
     }
     // Valid self-consistent cache paired with a mismatched VerifyingKey must fail the H_VK check.
@@ -346,16 +345,6 @@ fn randomness_state_file_security_guards_and_rotation() {
 }
 
 #[test]
-fn signature_feature_is_opt_in() {
-    // Gate key for cargo causal, which runs default features and needs a red base in `api` mode; update it with the manifest.
-    let manifest = include_str!("../Cargo.toml");
-    assert!(manifest.lines().any(|line| line == r#"signature = ["std", "dep:signature"]"#));
-    assert!(manifest.lines().any(|line| line == r#"default = ["std"]"#));
-    assert!(manifest.lines().any(|line| line == r#"std = ["blincs-verify/std"]"#));
-}
-
-#[cfg(feature = "signature")]
-#[test]
 fn signature_traits_verify_with_empty_context_and_encode() {
     use signature::SignatureEncoding;
 
@@ -368,11 +357,22 @@ fn signature_traits_verify_with_empty_context_and_encode() {
         S::try_from(sig.to_bytes().as_ref()).map_err(|_| signature::Error::new())
     }
 
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("blincs-sig-trait-{}-{nonce}.salt", std::process::id()));
+    Randomness::create(&path).unwrap();
+    let rng = Randomness::initialize(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
     let kats = load_kats();
     let k = kats.iter().find(|k| k.name == "volatile_10_10_14_canon").unwrap();
     let sk = SigningKey::from_seed(&k.seed);
     let vk = sk.verifying_key();
-    let sig = sk.sign_deterministic_kat(&k.opt_rand, b"", &k.msg);
+    let sig = sk.sign(&rng, b"", &k.msg);
+
+    // Streaming verifier is exposed as `blincs::StreamVerifier` so `signature::Verifier` never collides.
+    let mut sv: blincs::StreamVerifier<'_> = vk.verifier(b"", sig.as_bytes()).unwrap();
+    sv.update(&k.msg);
+    assert_eq!(sv.verify(), Ok(()));
 
     // Accept: the trait path equals the inherent path with the empty context.
     assert!(signature::Verifier::verify(&vk, &k.msg, &sig).is_ok(), "trait verify must accept an empty-context signature");

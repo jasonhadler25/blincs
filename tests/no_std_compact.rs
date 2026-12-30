@@ -14,13 +14,15 @@ fn no_std_compact_signing_key_roundtrip() {
     assert_eq!("uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra".parse::<VerifyingKey>().unwrap(), vk);
 
     let cache = sk.cache_bytes();
+    assert_eq!(cache.len(), blincs::COMPACT_CACHE_LEN);
+    assert_eq!(cache.len(), 2048);
     let restored = CompactSigningKey::from_seed_and_cache(&seed, vk, &cache).unwrap();
-    let mut bad_sentinel = cache;
-    bad_sentinel[0] ^= 0x80;
-    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, vk, &bad_sentinel).err(), Some(InvalidCompactCache));
-    let mut bad_leaf = cache;
-    bad_leaf[128 * 16] ^= 0x01;
-    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, vk, &bad_leaf).err(), Some(InvalidCompactCache));
+    let mut bad_first = cache;
+    bad_first[0] ^= 0x80;
+    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, vk, &bad_first).err(), Some(InvalidCompactCache));
+    let mut bad_last = cache;
+    bad_last[127 * 16] ^= 0x01;
+    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, vk, &bad_last).err(), Some(InvalidCompactCache));
     let mut wrong_vk_bytes = *vk.as_bytes();
     wrong_vk_bytes[0] ^= 0x01;
     assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, VerifyingKey::from_bytes(wrong_vk_bytes), &cache).err(), Some(InvalidCompactCache));

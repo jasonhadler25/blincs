@@ -1,6 +1,6 @@
 //! Zero-allocation `#![no_std]` Volatile signing key (`CompactSigningKey`) for canonical
-//! `[10, 10, 14]` (`4 KiB` Flash top-tree cache `h = 7..=14`, `5,972`-byte signature, C1/C2/C3
-//! integrity checks).
+//! `[10, 10, 14]` (`2 KiB` persistent Flash frontier cache of `128` `h = 7` subtree roots,
+//! `5,972`-byte signature, C1/C2/C3 integrity checks).
 //!
 //! Produces **bit-for-bit identical** verifying keys and signatures to host `SigningKey`.
 
@@ -8,17 +8,17 @@ use crate::content::{prepare_sign_slice, prepare_sign_stream};
 use crate::few_time::fors_sign_compact;
 use crate::one_time::{wots_pk_single, wots_sign_capture_single};
 use crate::params::{
-    COMPACT_CACHE_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_SLOTS, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, HtCoords, N, SALT_LEN, SEED_LEN, SecretKey, Shape,
-    VERIFYING_KEY_LEN, VOL_H0, VOL_H1, VOL_H2, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compress_at_16, compute_vk, ct_eq, fail_stop, heap_slot, t_ht_node,
+    COMPACT_CACHE_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_ROOTS, COMPACT_CACHE_SLOTS, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, HtCoords, N, SALT_LEN,
+    SEED_LEN, SecretKey, Shape, VERIFYING_KEY_LEN, VOL_H0, VOL_H1, VOL_H2, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compress_at_16, compute_vk, ct_eq, fail_stop,
+    heap_slot, t_ht_node,
 };
 use crate::{SignError, VerifyingKey, assemble_and_verify_sig};
 use blake3_servil_core::throughput::Compressor;
 use core::fmt;
 
-/// Error returned when reconstructing a [`CompactSigningKey`] from a seed and cached top-layer
-/// Merkle nodes whose root commitment `H_VK` does not match the expected [`VerifyingKey`],
-/// whose unused sentinel slot `cache[0]` is non-zero, or whose internal Merkle links
-/// (`h = 8..=14`) do not authenticate up to `cache[1]`.
+/// Error returned when reconstructing a [`CompactSigningKey`] from a seed and `2 KiB` persistent
+/// frontier cache (`128` `h = 7` subtree roots) whose reconstructed root commitment `H_VK` does
+/// not match the expected [`VerifyingKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidCompactCache;
 
@@ -84,7 +84,8 @@ fn reduce_merkle_tree<const H: usize>(
 }
 
 /// Zero-allocation `#![no_std]` Volatile BLINCS signing key for canonical `[10, 10, 14]`
-/// (`32 B` master seed + `4 KiB` Flash cache `h = 7..=14`, `0 B` heap, `0 B` lookup tables).
+/// (`32 B` master seed + `2 KiB` persistent Flash frontier cache of `128` `h = 7` roots,
+/// expanded in RAM to `h = 7..=14`, `0 B` heap, `0 B` lookup tables).
 #[derive(Clone)]
 pub struct CompactSigningKey {
     sk: SecretKey,
@@ -119,12 +120,10 @@ impl CompactSigningKey {
         Self { sk, vk, cache }
     }
 
-    /// Reconstruct a `CompactSigningKey` from `(master_seed, verifying_key, cache_bytes)`,
-    /// enforcing full boot-time cache integrity:
-    /// - sentinel slot `cache[0] == [0; 16]`,
-    /// - root commitment `H_VK(P, cache[1], shape4) == verifying_key` in constant time, and
-    /// - all `127` internal Merkle parent links (`h = 8..=14`) committing every cached `h = 7`
-    ///   subtree root (`cache[128..=255]`) up to `cache[1]`.
+    /// Reconstruct a `CompactSigningKey` from `(master_seed, verifying_key, cache_bytes)` (`2 KiB`,
+    /// the `128` `h = 7` subtree roots), rebuilding the `127` upper internal nodes (`h = 8..=14`)
+    /// in RAM and enforcing full boot-time cache integrity via constant-time root commitment
+    /// `H_VK(P, root, shape4) == verifying_key`.
     pub fn from_seed_and_cache(
         master_seed: &[u8; SEED_LEN],
         verifying_key: VerifyingKey,
@@ -132,16 +131,8 @@ impl CompactSigningKey {
     ) -> Result<Self, InvalidCompactCache> {
         let sk = SecretKey::derive(*master_seed);
         let mut cache = [[0u8; N]; COMPACT_CACHE_SLOTS];
-        for (slot, chunk) in cache.iter_mut().zip(cache_bytes.chunks_exact(N)) {
+        for (slot, chunk) in cache[COMPACT_CACHE_ROOTS..].iter_mut().zip(cache_bytes.chunks_exact(N)) {
             slot.copy_from_slice(chunk);
-        }
-        if !ct_eq(&cache[0], &[0u8; N]) {
-            return Err(InvalidCompactCache);
-        }
-        let root = cache[1];
-        let derived_vk = compute_vk(sk.public_seed(), &root, Shape::VOLATILE_10_10_14.to_bytes());
-        if !ct_eq(&derived_vk, verifying_key.as_bytes()) {
-            return Err(InvalidCompactCache);
         }
         let pub_oc = sk.pub_on_core();
         let mut pair = [0u8; 32];
@@ -151,11 +142,13 @@ impl CompactSigningKey {
                 let slot = heap_slot(VOL_H2, h, u);
                 pair[..N].copy_from_slice(&cache[slot * 2]);
                 pair[N..].copy_from_slice(&cache[slot * 2 + 1]);
-                let parent = compress_at_16(&pub_oc, &pair, t_ht_node(2, 0, VOL_H2 as u8, h as u8, u as u64));
-                if !ct_eq(&parent, &cache[slot]) {
-                    return Err(InvalidCompactCache);
-                }
+                cache[slot] = compress_at_16(&pub_oc, &pair, t_ht_node(2, 0, VOL_H2 as u8, h as u8, u as u64));
             }
+        }
+        let root = cache[1];
+        let derived_vk = compute_vk(sk.public_seed(), &root, Shape::VOLATILE_10_10_14.to_bytes());
+        if !ct_eq(&derived_vk, verifying_key.as_bytes()) {
+            return Err(InvalidCompactCache);
         }
         Ok(Self { sk, vk: derived_vk, cache })
     }
@@ -172,10 +165,11 @@ impl CompactSigningKey {
         VerifyingKey::from_bytes(self.vk)
     }
 
-    /// Export the 4 KiB top-layer cache (`h = 7..=14`, non-secret public Merkle nodes) for Flash storage.
+    /// Export the `2 KiB` persistent top-layer frontier cache (`128` `h = 7` non-secret public
+    /// Merkle subtree roots) for Flash storage.
     pub fn cache_bytes(&self) -> [u8; COMPACT_CACHE_LEN] {
         let mut out = [0u8; COMPACT_CACHE_LEN];
-        for (dst, src) in out.chunks_exact_mut(N).zip(self.cache.iter()) {
+        for (dst, src) in out.chunks_exact_mut(N).zip(self.cache[COMPACT_CACHE_ROOTS..].iter()) {
             dst.copy_from_slice(src);
         }
         out
@@ -229,7 +223,7 @@ impl CompactSigningKey {
             let l1_root = self.sign_subtree_compact::<VOL_H1>(&pub_oc, 1, coords.tree1, VOL_H1 as u8, 0, coords.leaf1, &l0_root, wots1, auth1);
             off += WOTS_LAYER_LEN + VOL_H1 * N;
 
-            // Layer 2 (h = 14) using 4 KiB Flash cache (h = 7..=14): rebuild 128-leaf pruned subtree,
+            // Layer 2 (h = 14) using in-RAM upper-tree cache (`h = 7..=14`, restored from 2 KiB Flash frontier):
             // verify its root matches the cached h = 7 slot (zero extra hashes), and copy upper
             // authentication siblings; mandatory pre-release `VerifyCore` verifies the full path and
             // `H_VK` commitment before the signature can be released.

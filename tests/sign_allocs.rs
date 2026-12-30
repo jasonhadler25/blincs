@@ -57,18 +57,24 @@ fn count_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
 
 #[test]
 fn steady_state_host_sign_and_verify_batch_allocate_no_internal_scratch() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let salt_path = std::env::temp_dir().join(format!("blincs-alloc-test-{}-{nonce}.salt", std::process::id()));
+    blincs::Randomness::create(&salt_path).unwrap();
+    let rng = blincs::Randomness::initialize(&salt_path).unwrap();
+    let _ = std::fs::remove_file(&salt_path);
+
     let sk = SigningKey::from_seed(&[0x33u8; 32]);
     let vk = sk.verifying_key();
     let ctx = b"alloc-check";
     let msg = b"steady state zero scratch heap churn";
 
     // Warm up TLS FORS and WOTS scratch buffers once on canonical Volatile [10, 10, 14].
-    let warm = sk.sign_deterministic_kat(&[0x11u8; 32], ctx, msg);
+    let warm = sk.sign(&rng, ctx, msg);
     assert!(vk.verify(ctx, msg, warm.as_bytes()).is_ok());
 
     // Steady-state sign must allocate only the returned `Signature(Box<[u8; VOLATILE_SIG_LEN]>)`
     // (the second pass under `glitch-hardening` uses a stack buffer, adding zero heap allocations).
-    let (sign_allocs, sig) = count_allocs(|| sk.sign_deterministic_kat(&[0x22u8; 32], ctx, msg));
+    let (sign_allocs, sig) = count_allocs(|| sk.sign(&rng, ctx, msg));
     assert_eq!(sign_allocs, 1, "steady-state sign must allocate only the returned Signature");
     assert!(vk.verify(ctx, msg, sig.as_bytes()).is_ok());
 
@@ -81,7 +87,7 @@ fn steady_state_host_sign_and_verify_batch_allocate_no_internal_scratch() {
 
     let sk2 = SigningKey::from_seed(&[0x44u8; 32]);
     let vk2 = sk2.verifying_key();
-    let sig2 = sk2.sign_deterministic_kat(&[0x55u8; 32], ctx, msg);
+    let sig2 = sk2.sign(&rng, ctx, msg);
     let mut interleaved = [(vk, sig.as_bytes().as_slice()); 20];
     for (i, slot) in interleaved.iter_mut().enumerate() {
         if i % 2 == 1 {

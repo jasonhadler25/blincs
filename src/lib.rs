@@ -42,16 +42,16 @@
 //! assert!(compact.verifying_key().verify(b"demo", b"compact", &out).is_ok());
 //! ```
 //!
-//! **RustCrypto `signature` traits:** Cargo feature `signature` is off by default. With `signature`
-//! and `std`, `VerifyingKey` implements `signature::Verifier<Signature>` and `Signature` implements
+//! **RustCrypto `signature` traits:** Enabled unconditionally under the default `std` feature:
+//! `VerifyingKey` implements `signature::Verifier<Signature>` and `Signature` implements
 //! `signature::SignatureEncoding`. The trait path verifies with the empty context (`ctx = b""`).
-//! `blincs::Verifier` is the streaming verifier struct; `signature::Verifier` is the trait.
+//! `blincs::StreamVerifier` is the streaming verifier struct; `signature::Verifier` is the trait.
 //! Method-call syntax on a `VerifyingKey` value selects the inherent 3-argument `verify`. Generic
 //! code bound on `V: signature::Verifier<S>` calls the trait method, and concrete code selects it
 //! with `signature::Verifier::verify(&vk, message, &sig)`.
 //!
 //! ```rust
-//! # #[cfg(all(feature = "std", feature = "signature"))]
+//! # #[cfg(feature = "std")]
 //! # {
 //! use signature::{SignatureEncoding, Verifier};
 //!
@@ -80,7 +80,8 @@ mod params;
 mod randomness;
 
 pub use blincs_verify::{
-    InvalidVerifyingKey, MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN, Verifier, VerifyError, VerifyingKey, quorum,
+    InvalidVerifyingKey, MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN, Verifier as StreamVerifier, VerifyError,
+    VerifyingKey, quorum,
 };
 pub use compact::{CompactSigningKey, InvalidCompactCache};
 pub use params::{COMPACT_CACHE_LEN, SEED_LEN};
@@ -208,8 +209,7 @@ mod host {
         }
     }
 
-    /// Available with Cargo features `signature` and `std`. Return the wire signature as heap bytes (zero copy).
-    #[cfg(feature = "signature")]
+    /// Return the wire signature as heap bytes (zero copy).
     impl From<Signature> for Box<[u8]> {
         #[inline]
         fn from(sig: Signature) -> Self {
@@ -217,9 +217,8 @@ mod host {
         }
     }
 
-    /// Available with Cargo features `signature` and `std`. RustCrypto `signature::SignatureEncoding`
-    /// for the canonical Volatile `[10, 10, 14]` wire signature (`5,972` B). `to_bytes` returns a heap copy.
-    #[cfg(feature = "signature")]
+    /// RustCrypto `signature::SignatureEncoding` for the canonical Volatile `[10, 10, 14]` wire
+    /// signature (`5,972` B). `to_bytes` returns a heap copy.
     impl signature::SignatureEncoding for Signature {
         type Repr = Box<[u8]>;
 
@@ -229,14 +228,12 @@ mod host {
         }
     }
 
-    /// Available with Cargo features `signature` and `std`. RustCrypto `signature::Verifier` over an
-    /// in-memory message with the **empty context**: it returns `Ok(())` exactly when
-    /// `VerifyingKey::verify(b"", msg, sig.as_bytes())` returns `Ok(())`. A signature made with a
-    /// different context fails here. This path accepts the canonical Volatile `[10, 10, 14]`
-    /// [`Signature`] only; the inherent [`VerifyingKey::verify`] accepts each valid shape and each
-    /// context of 0 to 255 bytes. For a `Signature` value, the one inherent error is
-    /// `VerifyError::InvalidSignature`.
-    #[cfg(feature = "signature")]
+    /// RustCrypto `signature::Verifier` over an in-memory message with the **empty context**: it
+    /// returns `Ok(())` exactly when `VerifyingKey::verify(b"", msg, sig.as_bytes())` returns
+    /// `Ok(())`. A signature made with a different context fails here. This path accepts the
+    /// canonical Volatile `[10, 10, 14]` [`Signature`] only; the inherent [`VerifyingKey::verify`]
+    /// accepts each valid shape and each context of 0 to 255 bytes. For a `Signature` value, the
+    /// one inherent error is `VerifyError::InvalidSignature`.
     impl signature::Verifier<Signature> for VerifyingKey {
         fn verify(&self, msg: &[u8], sig: &Signature) -> Result<(), signature::Error> {
             VerifyingKey::verify(self, b"", msg, sig.as_bytes()).map_err(|_| signature::Error::new())
@@ -317,9 +314,9 @@ mod host {
             Ok(self.assemble_and_verify(&prep.r, &prep.x))
         }
 
-        /// Deterministic KAT-only signing helper with explicit `opt_rand` (do NOT use in production).
-        #[doc(hidden)]
-        pub fn sign_deterministic_kat(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Signature {
+        /// Crate-local deterministic KAT signing helper with explicit `opt_rand` (never exposed publicly).
+        #[cfg(test)]
+        pub(crate) fn sign_deterministic_kat(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Signature {
             let prep = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
             self.assemble_and_verify(&prep.r, &prep.x)
         }
@@ -340,3 +337,44 @@ mod host {
 
 #[cfg(feature = "std")]
 pub use host::{Signature, SigningKey};
+
+#[cfg(all(test, feature = "std"))]
+mod kat_tests {
+    use super::{Signature, SigningKey, VOLATILE_SIG_LEN, VerifyingKey};
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0);
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn host_signing_key_reproduces_canonical_volatile_kat_byte_for_byte() {
+        let raw = include_str!("../test_vectors/blincs_opt3_designx_kat.json");
+        let line = raw.lines().map(str::trim).find(|l| l.contains("\"volatile_10_10_14_canon\"")).unwrap();
+        let field = |k: &str| -> String {
+            let pat = format!("\"{k}\":\"");
+            let start = line.find(&pat).unwrap() + pat.len();
+            let end = line[start..].find('"').unwrap() + start;
+            line[start..end].to_string()
+        };
+        let seed: [u8; 32] = from_hex(&field("seed")).try_into().unwrap();
+        let opt_rand: [u8; 32] = from_hex(&field("opt_rand")).try_into().unwrap();
+        let ctx = from_hex(&field("ctx"));
+        let msg = from_hex(&field("msg"));
+        let vk_bytes: [u8; 24] = from_hex(&field("vk")).try_into().unwrap();
+        let vk_b32 = field("vk_b32");
+        let want_sig = from_hex(&field("sig"));
+
+        let sk = SigningKey::from_seed(&seed);
+        let vk = VerifyingKey::from_bytes(vk_bytes);
+        assert_eq!(sk.verifying_key(), vk);
+        assert_eq!(sk.verifying_key().to_string(), vk_b32);
+
+        let sig = sk.sign_deterministic_kat(&opt_rand, &ctx, &msg);
+        assert_eq!(sig.as_bytes().len(), VOLATILE_SIG_LEN);
+        assert_eq!(sig.as_ref(), sig.as_bytes().as_slice());
+        assert_eq!(Signature::try_from(sig.as_bytes().as_slice()).unwrap(), sig);
+        vk.verify(&ctx, &msg, sig.as_bytes()).unwrap();
+        assert_eq!(sig.as_bytes().as_slice(), want_sig.as_slice(), "host SigningKey canonical KAT mismatch");
+    }
+}

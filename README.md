@@ -18,10 +18,10 @@ What callers and operators may rely on — and what stays internal (full operato
 | Rust type | Protocol object | Size / Role |
 |---|---|---|
 | `SigningKey` | Host wide-SIMD Volatile signing key | 32-byte master seed + 512 KiB RAM cache |
-| `CompactSigningKey` | `#![no_std]` zero-alloc Volatile signing key | 32-byte master seed + 4 KiB external cache |
+| `CompactSigningKey` | `#![no_std]` zero-alloc Volatile signing key | 32-byte master seed + 2 KiB external cache |
 | `VerifyingKey` | Hashed verifying key (`H_VK`) | 24 bytes (39-char lowercase Base32) |
 | `Signature` | Owned BLINCS wire signature | 5,972 bytes for canonical `[10, 10, 14]` |
-| `Verifier` | Streaming single-pass verifier | Zero-alloc stack state (`std::io::Write` with `std`) |
+| `StreamVerifier` | Streaming single-pass verifier | Zero-alloc stack state (`std::io::Write` with `std`) |
 | `quorum` | Weighted-threshold quorum & batch verifier | Generic `Threshold`, `WeightedKey`, `IndexedSignature` |
 
 ## Quick Start
@@ -63,13 +63,11 @@ fn run_signer(saved_seed: &[u8; SEED_LEN], pinned_vk: [u8; VERIFYING_KEY_LEN]) -
 
 ## RustCrypto `signature` Traits
 
-Turn on the Cargo feature `signature` of `blincs`, and add the crate `signature` 3 as a dependency of your crate.
-
-With Cargo features `signature` and `std`, `VerifyingKey` implements `signature::Verifier<Signature>` and `Signature` implements `signature::SignatureEncoding`.
+Under the default `std` feature, `VerifyingKey` implements `signature::Verifier<Signature>` and `Signature` implements `signature::SignatureEncoding` (add `signature` 3 to your crate to call the trait methods directly).
 
 The trait path verifies with the empty context: `signature::Verifier::verify(&vk, message, &sig)` returns `Ok(())` exactly when `VerifyingKey::verify(&vk, b"", message, sig.as_bytes())` returns `Ok(())`. Sign with `ctx = b""` for a verifier on this path. Each protocol that uses one key on this path shares that one context domain.
 
-The crate docs in [`src/lib.rs`](src/lib.rs) give the generic example, the name rule (`blincs::Verifier` and `signature::Verifier`) and the method-selection rule.
+The streaming verifier is exported as `blincs::StreamVerifier` (avoiding name collisions with `signature::Verifier`); the crate docs in [`src/lib.rs`](src/lib.rs) give the generic example and the method-selection rule.
 
 ## Why `Randomness` Hedges the Platform CSPRNG
 
@@ -81,8 +79,8 @@ The `quorum` module provides generic weighted-threshold verification (`Threshold
 
 ## Runtime Profile & Platforms
 
-- **Memory:** Host `SigningKey` keeps a `512 KiB` rebuildable top-layer Merkle cache (`h = 0..=14`) plus a single `648 KiB` reusable per-thread scratch workspace (`HostScratch`, shared sequentially by FORS and hypertree signing). `VerifyingKey::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSigningKey` uses `0 B` heap and owns a `4 KiB` resident top-layer cache (`COMPACT_CACHE_LEN`, exportable for external Flash storage).
-- **Streaming & `#![no_std]`:** `SigningKey::sign_with` calls the message closure twice and returns `Err(SignError::StreamChanged)` if the stream changes between passes; `VerifyingKey::verifier` returns a single-pass `Verifier` (`std::io::Write` under `std`).
+- **Memory:** Host `SigningKey` keeps a `512 KiB` rebuildable top-layer Merkle cache (`h = 0..=14`) plus a single `648 KiB` reusable per-thread scratch workspace (`HostScratch`, shared sequentially by FORS and hypertree signing). `VerifyingKey::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSigningKey` uses `0 B` heap, exports a `2 KiB` persistent top-layer frontier cache (`COMPACT_CACHE_LEN`, `128` `h = 7` roots) for external Flash storage, and expands it to `h = 7..=14` in RAM.
+- **Streaming & `#![no_std]`:** `SigningKey::sign_with` calls the message closure twice and returns `Err(SignError::StreamChanged)` if the stream changes between passes; `VerifyingKey::verifier` returns a single-pass `StreamVerifier` (`blincs_verify::Verifier`, implementing `std::io::Write` under `std`).
 - **Platforms:** Host (`std`): Linux (`x86_64`, `aarch64`, `riscv64`), macOS (`aarch64`), Windows (`x86_64`). `#![no_std]`: bare-metal `x86_64`, `aarch64`, `riscv64`, and Arm Cortex-M33/M55 (`thumbv8m.main-none-eabi{,hf}`).
 - **Signing budget & fault hardening:** Rotate each key within **10^9 (one billion) signatures** across all replicas, and see [`SECURITY.md`](SECURITY.md) for randomness, `glitch-hardening`, and crash-only rules.
 

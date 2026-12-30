@@ -35,23 +35,19 @@ include = [
     "/LICENSE-*",
 ]
 
-[package.metadata.docs.rs]
-features = ["signature"]
-
 [features]
 default = ["std"]
-# Host `std` support: enables heap-cached wide-SIMD `SigningKey`, `Signature`, on-disk `Randomness`, and `std::io::Write` for `Verifier`.
-# Disable (`default-features = false`) for `#![no_std]` zero-allocation Cortex-M33/M55 `CompactSigningKey` & `VerifyingKey`.
-std = ["blincs-verify/std"]
+# Host `std` support: enables heap-cached wide-SIMD `SigningKey`, `Signature`, on-disk `Randomness`,
+# `std::io::Write` for `StreamVerifier`, and RustCrypto `signature` 3 traits (`Verifier<Signature>`
+# for `VerifyingKey` and `SignatureEncoding` for `Signature`).
+# Disable (`default-features = false`) for `#![no_std]` zero-allocation Cortex-M33/M55 `CompactSigningKey`
+# & `VerifyingKey` (zero third-party dependencies beyond `blake3-servil-core`).
+std = ["blincs-verify/std", "dep:signature"]
 # Opt-in physical fault/glitch countermeasure for signing: executes two independent passes of
 # header/FORS/hypertree assembly (`write_once`, after deriving `(R, X)`) and checks constant-time
 # equality before pre-release Verify. Recommended for physically exposed deployments (such as
 # Cortex-M / HSM signers).
 glitch-hardening = []
-# Opt-in RustCrypto `signature` 3 trait impls (implies `std`): `Verifier<Signature>` for
-# `VerifyingKey` and `SignatureEncoding` for `Signature`. The trait path verifies with the empty
-# context. Adds the crate `signature`; the default build depends on `blake3-servil-core` only.
-signature = ["std", "dep:signature"]
 
 [dependencies]
 blake3-servil-core = { version = "=0.21.0", default-features = false }

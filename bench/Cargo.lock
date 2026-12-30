@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "blake3-servil-core",
  "blincs-verify",
+ "signature",
 ]
 
 [[package]]
@@ -44,3 +45,9 @@ dependencies = [
 name = "clocks"
 version = "0.1.0"
 source = "git+https://github.com/servil-software-factory/bench-hashes?rev=cade30fdb71682719f5fa3e586ff96146ae9fc25#cade30fdb71682719f5fa3e586ff96146ae9fc25"
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
