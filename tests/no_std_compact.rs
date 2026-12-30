@@ -4,6 +4,7 @@ use blincs::{CompactSigningKey, InvalidCompactCache, VOLATILE_SIG_LEN, Verifying
 
 #[test]
 fn no_std_compact_signing_key_roundtrip() {
+    blincs::initialize();
     let seed = [0x42u8; 32];
     let opt_rand = [0x77u8; 32];
     let ctx = b"vnext-canon";

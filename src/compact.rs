@@ -102,6 +102,8 @@ impl fmt::Debug for CompactSigningKey {
 impl CompactSigningKey {
     /// Generate a `CompactSigningKey` deterministically from a 32-byte `master_seed` (`[10, 10, 14]`),
     /// streaming all `16,384` top-layer leaves through a `14`-slot stack accumulator (`0 B` heap).
+    ///
+    /// Requires [`crate::initialize`] to have been called once in this process.
     pub fn from_seed(master_seed: &[u8; SEED_LEN]) -> Self {
         let sk = SecretKey::derive(*master_seed);
         let pub_oc = sk.pub_on_core();
@@ -293,6 +295,7 @@ mod tests {
         if std::env::var_os(ABORT_CHILD_ENV).is_none() {
             return;
         }
+        crate::initialize();
         let seed = [0x42u8; SEED_LEN];
         let opt_rand = [0x77u8; SALT_LEN];
         let ctx = b"vnext-canon";

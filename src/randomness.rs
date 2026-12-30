@@ -1,4 +1,4 @@
-use crate::params::{N, ensure_init};
+use crate::params::N;
 use blake3_servil_core::{Mode, convenience};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -350,12 +350,12 @@ impl fmt::Debug for Randomness {
 impl Randomness {
     /// Create a new 32-byte randomness state file at `path` (`0600` on Unix, inherited ACLs on Windows).
     ///
-    /// Store state files inside a private, non-world-writable directory owned by the signer user.
+    /// Requires [`crate::initialize`] to have been called once in this process. Store state files inside
+    /// a private, non-world-writable directory owned by the signer user.
     /// Fails with `AlreadyExists` if `path` already exists, never overwriting an existing state
     /// file or unrelated path. Stages the complete 32-byte file, syncs it, publishes atomically
     /// via no-replace `hard_link`, removes the staging link, and on Unix syncs the parent directory.
     pub fn create(path: impl AsRef<Path>) -> io::Result<()> {
-        ensure_init();
         let path = path.as_ref();
         let pool = mix_pool(None, &read_os_randomness()?, std::process::id());
         let next_seed = derive_key(CTX_NEXT_SEED, &pool);
@@ -366,7 +366,7 @@ impl Randomness {
     /// and the process ID. Rotate `path` to a fresh 32-byte successor by syncing a
     /// sibling temporary file and renaming it into place. Concurrent startups use no
     /// locks: the last writer wins. On Unix the parent directory is also synced after
-    /// the rename.
+    /// the rename. Requires [`crate::initialize`] to have been called once in this process.
     ///
     /// Store state files in a private directory owned by the signer user. Only a
     /// regular file of exactly 32 bytes is accepted. Unix rejects symlinks at the
@@ -376,7 +376,6 @@ impl Randomness {
     /// grants private access to new files via inherited ACLs; these are not checked.
     /// No parent-directory sync or power-loss guarantee is provided on Windows.
     pub fn initialize(path: impl AsRef<Path>) -> io::Result<Self> {
-        ensure_init();
         let path = path.as_ref();
         let (mut f, prior_uid) = open_private_regular_file(path)?;
         let prior = read_exact_seed(&mut f)?;

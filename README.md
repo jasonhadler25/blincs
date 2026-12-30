@@ -31,12 +31,13 @@ A signing host keeps **two separate private files**:
 2. **A per-host randomness state file** (`blincs.salt`, 32 bytes, `0600` on Unix) — provision once with `Randomness::create`, then rotate on every process startup with `Randomness::initialize`.
 
 ```rust
-use blincs::{Randomness, SEED_LEN, Signature, SigningKey, VERIFYING_KEY_LEN, VerifyingKey};
+use blincs::{Randomness, SEED_LEN, Signature, SigningKey, SigningWorkspace, VERIFYING_KEY_LEN, VerifyingKey};
 
 const SALT_PATH: &str = "/var/lib/myapp/blincs.salt";
 
 // 1. One-time host provisioning (run once when setting up a host; fails if the file exists):
 fn provision_host() -> std::io::Result<([u8; SEED_LEN], [u8; VERIFYING_KEY_LEN])> {
+    blincs::initialize();
     Randomness::create(SALT_PATH)?;
     let rng = Randomness::initialize(SALT_PATH)?;
     let sk = SigningKey::generate(&rng);
@@ -46,13 +47,15 @@ fn provision_host() -> std::io::Result<([u8; SEED_LEN], [u8; VERIFYING_KEY_LEN])
 
 // 2. Ordinary process startup (fails closed if `SALT_PATH` is missing or unsafe):
 fn run_signer(saved_seed: &[u8; SEED_LEN], pinned_vk: [u8; VERIFYING_KEY_LEN]) -> Result<(), Box<dyn std::error::Error>> {
+    blincs::initialize();
     let rng = Randomness::initialize(SALT_PATH)?;
     let sk = SigningKey::from_seed(saved_seed);
+    let mut ws = SigningWorkspace::new();
 
     // Sign an in-memory message with explicit context framing (0..=255 B ctx):
     let ctx = b"myapp-v1";
     let message = b"hello, world";
-    let sig: Signature = sk.sign(&rng, ctx, message);
+    let sig: Signature = sk.sign(&mut ws, &rng, ctx, message);
 
     // Verify against a pinned or authenticated VerifyingKey:
     let expected = VerifyingKey::from_bytes(pinned_vk);
@@ -79,7 +82,7 @@ The `quorum` module provides generic weighted-threshold verification (`Threshold
 
 ## Runtime Profile & Platforms
 
-- **Memory:** Host `SigningKey` keeps a `512 KiB` rebuildable top-layer Merkle cache (`h = 0..=14`) plus a single `648 KiB` reusable per-thread scratch workspace (`HostScratch`, shared sequentially by FORS and hypertree signing). `VerifyingKey::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSigningKey` uses `0 B` heap, exports a `2 KiB` persistent top-layer frontier cache (`COMPACT_CACHE_LEN`, `128` `h = 7` roots) for external Flash storage, and expands it to `h = 7..=14` in RAM.
+- **Memory:** Host `SigningKey` keeps a `512 KiB` rebuildable top-layer Merkle cache (`h = 0..=14`); callers allocate an explicit `648 KiB` `SigningWorkspace` per signing thread (reused sequentially by FORS and hypertree signing, with zero hidden thread-local state). `VerifyingKey::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSigningKey` uses `0 B` heap, exports a `2 KiB` persistent top-layer frontier cache (`COMPACT_CACHE_LEN`, `128` `h = 7` roots) for external Flash storage, and expands it to `h = 7..=14` in RAM.
 - **Streaming & `#![no_std]`:** `SigningKey::sign_with` calls the message closure twice and returns `Err(SignError::StreamChanged)` if the stream changes between passes; `VerifyingKey::verifier` returns a single-pass `StreamVerifier` (`blincs_verify::Verifier`, implementing `std::io::Write` under `std`).
 - **Platforms:** Host (`std`): Linux (`x86_64`, `aarch64`, `riscv64`), macOS (`aarch64`), Windows (`x86_64`). `#![no_std]`: bare-metal `x86_64`, `aarch64`, `riscv64`, and Arm Cortex-M33/M55 (`thumbv8m.main-none-eabi{,hf}`).
 - **Signing budget & fault hardening:** Rotate each key within **10^9 (one billion) signatures** across all replicas, and see [`SECURITY.md`](SECURITY.md) for randomness, `glitch-hardening`, and crash-only rules.

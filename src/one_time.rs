@@ -6,7 +6,7 @@ use crate::params::{HtCoords, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, heap_slot, 
 use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wots_mt_unrank};
 use blake3_servil_core::throughput::Compressor;
 #[cfg(feature = "std")]
-use std::cell::RefCell;
+use core::fmt;
 
 #[cfg(feature = "std")]
 const HOST_WOTS_TILE: usize = 256;
@@ -19,8 +19,8 @@ const _: () = {
     assert!(VOL_LOWER_LEAVES % HOST_WOTS_TILE == 0, "lower layer leaf count must be an exact multiple of HOST_WOTS_TILE");
 };
 
-/// Single per-thread host signing workspace (`648 KiB` total) reused sequentially across
-/// FORS signing (`fors_sign_host`), lower hypertree signing, and `TopCache` construction.
+/// Internal tile scratch buffers (`624 KiB`) inside [`SigningWorkspace`], reused sequentially
+/// across FORS signing (`fors_sign_host`), lower hypertree signing, and `TopCache` construction.
 #[cfg(feature = "std")]
 pub(crate) struct WotsTileScratch {
     pub(crate) raw: Box<[[u8; N]]>,
@@ -30,21 +30,36 @@ pub(crate) struct WotsTileScratch {
     pub(crate) ctrs: Box<[u64]>,
 }
 
+/// Caller-owned host signing scratch workspace (`648 KiB`) for [`crate::SigningKey::sign`] and
+/// [`crate::SigningKey::sign_with`].
+///
+/// Allocate once per signing thread and reuse across signatures for zero per-signature scratch
+/// allocations; dropping the workspace immediately reclaims all `648 KiB`.
 #[cfg(feature = "std")]
-pub(crate) struct HostScratch {
+pub struct SigningWorkspace {
     pub(crate) tile: WotsTileScratch,
     tree_cur: Box<[[u8; N]; VOL_LOWER_LEAVES]>,
     tree_next: Box<[[u8; N]; VOL_LOWER_LEAVES / 2]>,
 }
 
 #[cfg(feature = "std")]
-thread_local! {
-    static HOST_SCRATCH: RefCell<Option<HostScratch>> = const { RefCell::new(None) };
+impl fmt::Debug for SigningWorkspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SigningWorkspace { .. }")
+    }
 }
 
 #[cfg(feature = "std")]
-impl HostScratch {
-    fn new() -> Self {
+impl Default for SigningWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "std")]
+impl SigningWorkspace {
+    /// Allocate a fresh `648 KiB` host signing workspace.
+    pub fn new() -> Self {
         Self {
             tile: WotsTileScratch {
                 raw: vec![[0u8; N]; HOST_WOTS_TILE * WOTS_LEN].into_boxed_slice(),
@@ -56,15 +71,6 @@ impl HostScratch {
             tree_cur: vec![[0u8; N]; VOL_LOWER_LEAVES].into_boxed_slice().try_into().expect("fixed length"),
             tree_next: vec![[0u8; N]; VOL_LOWER_LEAVES / 2].into_boxed_slice().try_into().expect("fixed length"),
         }
-    }
-
-    #[inline]
-    pub(crate) fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
-        HOST_SCRATCH.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let s = slot.get_or_insert_with(Self::new);
-            f(s)
-        })
     }
 }
 
@@ -216,11 +222,11 @@ pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
 
-    HostScratch::with(|sc| {
-        for (tile_idx, dst) in nodes[VOL_L2_LEAVES..].chunks_exact_mut(HOST_WOTS_TILE).enumerate() {
-            gen_wots_leaves_tile(&mut sc.tile, sk, &pub_bulk, &pub_oc, 2, (tile_idx * HOST_WOTS_TILE) as u64, None, dst);
-        }
-    });
+    let mut sc = SigningWorkspace::new();
+    for (tile_idx, dst) in nodes[VOL_L2_LEAVES..].chunks_exact_mut(HOST_WOTS_TILE).enumerate() {
+        gen_wots_leaves_tile(&mut sc.tile, sk, &pub_bulk, &pub_oc, 2, (tile_idx * HOST_WOTS_TILE) as u64, None, dst);
+    }
+    drop(sc);
 
     for h in 1..=VOL_H2 {
         let np = 1usize << (VOL_H2 - h);
@@ -242,7 +248,7 @@ pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
 fn sign_lower_layer_host(
-    sc: &mut HostScratch,
+    sc: &mut SigningWorkspace,
     sk: &SecretKey,
     pub_bulk: &Compressor,
     pub_oc: &Compressor,
@@ -283,7 +289,7 @@ fn sign_lower_layer_host(
 /// Sign the canonical Volatile `[10, 10, 14]` hypertree using `top_cache` for Layer 2,
 /// writing all WOTS signatures and Merkle auth paths into `ht_out`.
 #[cfg(feature = "std")]
-pub(crate) fn sign_hypertree_host(sc: &mut HostScratch, sk: &SecretKey, top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
+pub(crate) fn sign_hypertree_host(sc: &mut SigningWorkspace, sk: &SecretKey, top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
     let coords = HtCoords::from_j(j);

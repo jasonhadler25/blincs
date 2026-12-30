@@ -322,6 +322,7 @@ fn blake3_0210_compressor_api_and_tamper_rejection() {
 #[test]
 fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers() {
     use blincs::SigningKey;
+    blincs::initialize();
 
     let sk1 = SigningKey::from_seed(&[0x41u8; 32]);
     let sk2 = SigningKey::from_seed(&[0x42u8; 32]);
@@ -329,6 +330,7 @@ fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers()
     let vk2 = sk2.verifying_key();
     let ctx = b"BLINCS-batch-test";
 
+    let mut ws = blincs::SigningWorkspace::new();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let salt_path = std::env::temp_dir().join(format!("blincs-batch1-{}-{nonce}.salt", std::process::id()));
     blincs::Randomness::create(&salt_path).unwrap();
@@ -338,8 +340,8 @@ fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers()
     for msg in [b"short-digest-32-bytes-0123456789".as_slice(), &[0x5Au8; 1024]] {
         // 33 distinct signatures from sk1 (unique randomizer R -> unique j, FORS, WOTS, HT paths),
         // covering CAP-1, CAP, CAP+1, 2*CAP, and 2*CAP+1 on both x86_64 (CAP=16) and aarch64 (CAP=4).
-        let sigs1: Vec<_> = (0u8..33).map(|_| sk1.sign(&rng, ctx, msg)).collect();
-        let sigs2: Vec<_> = (0u8..4).map(|_| sk2.sign(&rng, ctx, msg)).collect();
+        let sigs1: Vec<_> = (0u8..33).map(|_| sk1.sign(&mut ws, &rng, ctx, msg)).collect();
+        let sigs2: Vec<_> = (0u8..4).map(|_| sk2.sign(&mut ws, &rng, ctx, msg)).collect();
 
         for len in [0usize, 1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 32, 33] {
             let items: Vec<_> = sigs1[..len].iter().map(|s| (vk1, s.as_bytes().as_slice())).collect();
@@ -387,6 +389,7 @@ fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers()
 #[test]
 fn verify_batch_noncontiguous_interleaved_window_boundary_and_tampers() {
     use blincs::SigningKey;
+    blincs::initialize();
 
     let sk1 = SigningKey::from_seed(&[0x41u8; 32]);
     let sk2 = SigningKey::from_seed(&[0x42u8; 32]);
@@ -394,6 +397,7 @@ fn verify_batch_noncontiguous_interleaved_window_boundary_and_tampers() {
     let vk2 = sk2.verifying_key();
     let ctx = b"BLINCS-noncontig-batch-test";
 
+    let mut ws = blincs::SigningWorkspace::new();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let salt_path = std::env::temp_dir().join(format!("blincs-batch2-{}-{nonce}.salt", std::process::id()));
     blincs::Randomness::create(&salt_path).unwrap();
@@ -401,8 +405,8 @@ fn verify_batch_noncontiguous_interleaved_window_boundary_and_tampers() {
     let _ = std::fs::remove_file(&salt_path);
 
     for msg in [b"short-digest-32-bytes-0123456789".as_slice(), &[0x5Au8; 1024]] {
-        let sigs1: Vec<_> = (0u8..33).map(|_| sk1.sign(&rng, ctx, msg)).collect();
-        let sigs2: Vec<_> = (0u8..4).map(|_| sk2.sign(&rng, ctx, msg)).collect();
+        let sigs1: Vec<_> = (0u8..33).map(|_| sk1.sign(&mut ws, &rng, ctx, msg)).collect();
+        let sigs2: Vec<_> = (0u8..4).map(|_| sk2.sign(&mut ws, &rng, ctx, msg)).collect();
 
         // Non-contiguous interleaved batch crossing the 64-item grouping window boundary (66 items
         // alternating 2 keys with distinct salts): every non-contiguous peer must be verified and

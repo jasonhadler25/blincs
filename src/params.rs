@@ -8,8 +8,8 @@ use blake3_servil_core::throughput::Compressor;
 pub(crate) use blincs_verify::__internal::ct_eq_slice;
 pub(crate) use blincs_verify::__internal::{
     BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, KEY_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, WOTS_LAYER_LEN, WOTS_LEN,
-    WOTS_STEPS, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice, parse_and_validate_header,
-    parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf, verify_core_from_x, wots_mt_unrank,
+    WOTS_STEPS, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, fold11, framed_hasher, hash_framed_slice, parse_and_validate_header, parse_selector,
+    quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf, verify_core_from_x, wots_mt_unrank,
 };
 #[cfg(feature = "std")]
 pub(crate) use blincs_verify::__internal::{FORS_T, t_wots_fold};
@@ -94,7 +94,6 @@ pub(crate) struct SecretKey {
 impl SecretKey {
     /// Derive `(P, sk_tree, sk_prf)` from `master_seed` for canonical Volatile `[10, 10, 14]`.
     pub(crate) fn derive(master_seed: [u8; SEED_LEN]) -> Self {
-        ensure_init();
         let ms_th = Compressor::new(Mode::Keyed(&master_seed)).on_this_core();
         let s4 = Shape::VOLATILE_10_10_14.to_bytes();
         let p = *ms_th.compress_at(&s4, T_PK_SEED).as_bytes();

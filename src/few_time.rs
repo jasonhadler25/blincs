@@ -3,7 +3,7 @@
 
 use crate::compact::reduce_merkle_tree_batched;
 #[cfg(feature = "std")]
-use crate::one_time::HostScratch;
+use crate::one_time::SigningWorkspace;
 #[cfg(feature = "std")]
 use crate::params::FORS_T;
 use crate::params::{FORS_A, FORS_K, FORS_SECTION_LEN, N, SecretKey, fold11, t_fors_leaf, t_fors_node};
@@ -24,17 +24,17 @@ fn write_fors_slot(fors_out: &mut [u8], row: usize, tree: usize, node: &[u8; N])
     fors_out[off..off + N].copy_from_slice(node);
 }
 
-/// Host binary FORS signing over all `45,056` leaves, reusing `HostScratch` buffers (`0` extra TLS
-/// memory), writing the `2,288` B global level-major FORS wire section into `fors_out`, and
-/// returning `val_0 = Fold11(roots)`.
+/// Host binary FORS signing over all `45,056` leaves, reusing caller-owned `SigningWorkspace`
+/// buffers (`0` scratch allocations), writing the `2,288` B global level-major FORS wire section
+/// into `fors_out`, and returning `val_0 = Fold11(roots)`.
 #[cfg(feature = "std")]
-pub(crate) fn fors_sign_host(sc: &mut HostScratch, sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], fors_out: &mut [u8]) -> [u8; N] {
+pub(crate) fn fors_sign_host(sc: &mut SigningWorkspace, sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], fors_out: &mut [u8]) -> [u8; N] {
     assert_eq!(fors_out.len(), FORS_SECTION_LEN);
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
     let mut roots = [[0u8; N]; FORS_K];
 
-    // Borrow non-overlapping views inside the single `HostScratch::tile` pool:
+    // Borrow non-overlapping views inside the single `SigningWorkspace::tile` pool:
     // `raw` (4096 <= 16384), `cur` (4096 <= 16384), `mid0` splits into `next` (2048) + `top_a` (1408 <= 2048),
     // `mid1` supplies `top_b` (704 <= 1024), and `ctrs` supplies `top_ctrs` (704 <= 4096).
     let raw = &mut sc.tile.raw[..FORS_T];

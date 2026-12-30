@@ -1,5 +1,7 @@
 use blincs::quorum::{IndexedSignature, QuorumError, Threshold, WeightedKey, verify_batch, verify_quorum};
-use blincs::{CompactSigningKey, InvalidCompactCache, Randomness, SignError, Signature, SigningKey, VOLATILE_SIG_LEN, VerifyError, VerifyingKey};
+use blincs::{
+    CompactSigningKey, InvalidCompactCache, Randomness, SignError, Signature, SigningKey, SigningWorkspace, VOLATILE_SIG_LEN, VerifyError, VerifyingKey,
+};
 use std::num::NonZeroU128;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,6 +52,7 @@ fn load_kats() -> Vec<Kat> {
 
 #[test]
 fn volatile_keygen_sign_and_verify_match_canonical_kats_byte_for_byte() {
+    blincs::initialize();
     let kats = load_kats();
     for k in &kats {
         let vk = VerifyingKey::from_bytes(k.vk);
@@ -89,6 +92,7 @@ fn wots_mt_cns_unranking_matches_normative_spec_kat() {
 
 #[test]
 fn compact_signing_key_matches_host_signing_key_bit_for_bit_on_volatile_10_10_14() {
+    blincs::initialize();
     let kats = load_kats();
     let kv = kats.iter().find(|k| k.name == "volatile_10_10_14_canon").unwrap();
 
@@ -144,6 +148,7 @@ fn compact_signing_key_matches_host_signing_key_bit_for_bit_on_volatile_10_10_14
 
 #[test]
 fn host_randomness_sign_streaming_and_quorum_end_to_end() {
+    blincs::initialize();
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let path = std::env::temp_dir().join(format!("blincs-opt3-test-{}-{nonce}.salt", std::process::id()));
     Randomness::create(&path).unwrap();
@@ -151,6 +156,7 @@ fn host_randomness_sign_streaming_and_quorum_end_to_end() {
     let _ = std::fs::remove_file(&path);
 
     let signers: Vec<SigningKey> = (0..5).map(|_| SigningKey::generate(&rng)).collect();
+    let mut ws = SigningWorkspace::new();
     let ctx = b"multi-party-approval-v1";
     let msg = b"digest-0xdeadbeefcafebabe0123456789abcdef";
 
@@ -159,7 +165,7 @@ fn host_randomness_sign_streaming_and_quorum_end_to_end() {
 
     // Test streaming sign + stream change detection
     let mut pass = 0usize;
-    let changed = signers[0].sign_with(&rng, ctx, |push| {
+    let changed = signers[0].sign_with(&mut ws, &rng, ctx, |push| {
         pass += 1;
         if pass == 1 {
             push(b"first")
@@ -170,7 +176,7 @@ fn host_randomness_sign_streaming_and_quorum_end_to_end() {
     });
     assert_eq!(changed, Err(SignError::StreamChanged));
 
-    let sigs: Vec<_> = signers.iter().map(|s| s.sign(&rng, ctx, msg)).collect();
+    let sigs: Vec<_> = signers.iter().map(|s| s.sign(&mut ws, &rng, ctx, msg)).collect();
     // Verify individually & via verify_batch
     let batch: Vec<(VerifyingKey, &[u8])> = signers.iter().zip(sigs.iter()).map(|(s, g)| (s.verifying_key(), g.as_bytes().as_slice())).collect();
     assert_eq!(verify_batch(&batch, ctx, msg), Ok(()));
@@ -211,6 +217,7 @@ fn host_randomness_sign_streaming_and_quorum_end_to_end() {
 
 #[test]
 fn randomness_state_file_security_guards_and_rotation() {
+    blincs::initialize();
     use std::fs;
     use std::io::ErrorKind;
     use std::path::PathBuf;
@@ -347,6 +354,7 @@ fn randomness_state_file_security_guards_and_rotation() {
 #[test]
 fn signature_traits_verify_with_empty_context_and_encode() {
     use signature::SignatureEncoding;
+    blincs::initialize();
 
     fn check_and_decode<V, S>(vk: &V, message: &[u8], sig: &S) -> Result<S, signature::Error>
     where
@@ -366,8 +374,9 @@ fn signature_traits_verify_with_empty_context_and_encode() {
     let kats = load_kats();
     let k = kats.iter().find(|k| k.name == "volatile_10_10_14_canon").unwrap();
     let sk = SigningKey::from_seed(&k.seed);
+    let mut ws = SigningWorkspace::default();
     let vk = sk.verifying_key();
-    let sig = sk.sign(&rng, b"", &k.msg);
+    let sig = sk.sign(&mut ws, &rng, b"", &k.msg);
 
     // Streaming verifier is exposed as `blincs::StreamVerifier` so `signature::Verifier` never collides.
     let mut sv: blincs::StreamVerifier<'_> = vk.verifier(b"", sig.as_bytes()).unwrap();

@@ -25,16 +25,18 @@
 //!   any internal mismatch (`std::process::abort()` under `std`, trapping panic under `#![no_std]`).
 //!   Streaming `sign_with` returns `Err(SignError::StreamChanged)` if the stream changes between
 //!   passes; cumulative inputs above `u64::MAX` bytes panic immediately.
-//! - **Caller obligations & full contract:** Authenticate [`VerifyingKey`] out-of-band, stay within
-//!   `10^9` total signatures per key, keep `blincs.salt` private (or pass fresh 32-byte TRNG bytes
-//!   to [`CompactSigningKey`]), and build production signers with `panic = "abort"`. Full operator
-//!   obligations live in `SECURITY.md` in the repository root.
+//! - **Caller obligations & full contract:** Call [`initialize`] once at process startup before
+//!   signing, key generation, or `Randomness` operations. Authenticate [`VerifyingKey`] out-of-band,
+//!   stay within `10^9` total signatures per key, keep `blincs.salt` private (or pass fresh 32-byte
+//!   TRNG bytes to [`CompactSigningKey`]), and build production signers with `panic = "abort"`. Full
+//!   operator obligations live in `SECURITY.md` in the repository root.
 //! - **Internal details:** Private helper modules, rebuildable cache representations, and human
 //!   error prose are internal implementation details and not part of the compatibility contract.
 //!
 //! ```rust
 //! use blincs::{CompactSigningKey, VOLATILE_SIG_LEN};
 //!
+//! blincs::initialize();
 //! // Zero-allocation `#![no_std]` CompactSigningKey (canonical Volatile `[10, 10, 14]`):
 //! let compact = CompactSigningKey::from_seed(&[0x77u8; 32]);
 //! let mut out = [0u8; VOLATILE_SIG_LEN];
@@ -84,9 +86,22 @@ pub use blincs_verify::{
     VerifyingKey, quorum,
 };
 pub use compact::{CompactSigningKey, InvalidCompactCache};
+#[cfg(feature = "std")]
+pub use one_time::SigningWorkspace;
 pub use params::{COMPACT_CACHE_LEN, SEED_LEN};
 #[cfg(feature = "std")]
 pub use randomness::Randomness;
+
+/// Run the `blake3-servil-core` startup self-test and CPU SIMD feature detection
+/// (`AVX-512` / `AVX2` / `NEON` / `SME2` / `RVV`).
+///
+/// Call once at process startup before any signing, key generation, or `Randomness` operation
+/// (omitting it panics fail-closed on the first BLAKE3 call). Safe to call multiple times or
+/// concurrently.
+#[inline]
+pub fn initialize() {
+    blake3_servil_core::initialize();
+}
 
 use core::error::Error;
 use core::fmt;
@@ -166,7 +181,7 @@ mod host {
     use super::{Randomness, SEED_LEN, SignError, VK_LEN, VOLATILE_SIG_LEN, VerifyError, VerifyingKey, assemble_and_verify_sig, parse_and_validate_header};
     use crate::content::{prepare_sign_slice, prepare_sign_stream};
     use crate::few_time::fors_sign_host;
-    use crate::one_time::{HostScratch, TopCache, build_top_cache, sign_hypertree_host};
+    use crate::one_time::{SigningWorkspace, TopCache, build_top_cache, sign_hypertree_host};
     use crate::params::{FORS_SECTION_LEN, SALT_LEN, SecretKey, Shape, compute_vk};
     use core::fmt;
 
@@ -263,12 +278,16 @@ mod host {
 
     impl SigningKey {
         /// Generate a fresh canonical Volatile `[10, 10, 14]` signing key from `randomness`.
+        ///
+        /// Requires [`crate::initialize`] to have been called once in this process.
         pub fn generate(randomness: &Randomness) -> Self {
             let seed = randomness.draw();
             Self::from_seed(&seed)
         }
 
         /// Deterministically derive a canonical Volatile `[10, 10, 14]` keypair from `master_seed`.
+        ///
+        /// Requires [`crate::initialize`] to have been called once in this process.
         pub fn from_seed(master_seed: &[u8; SEED_LEN]) -> Self {
             let sk = SecretKey::derive(*master_seed);
             let top_cache = build_top_cache(&sk);
@@ -289,21 +308,24 @@ mod host {
             VerifyingKey::from_bytes(self.vk)
         }
 
-        /// Sign `(ctx, message)` with fresh hedged randomness from `randomness` (fail-closed on RNG error).
+        /// Sign `(ctx, message)` using caller-owned `workspace` and fresh hedged randomness from
+        /// `randomness` (fail-closed on RNG error).
         ///
         /// Panics if `ctx.len() > MAX_CTX_LEN` (`255`).
-        pub fn sign(&self, randomness: &Randomness, ctx: &[u8], message: &[u8]) -> Signature {
+        pub fn sign(&self, workspace: &mut SigningWorkspace, randomness: &Randomness, ctx: &[u8], message: &[u8]) -> Signature {
             let opt_rand = randomness.draw();
             let prep = prepare_sign_slice(&self.sk, &self.vk, &opt_rand, ctx, message);
             randomness.mix_entropy(&prep.d_msg);
-            self.assemble_and_verify(&prep.r, &prep.x)
+            self.assemble_and_verify(workspace, &prep.r, &prep.x)
         }
 
-        /// Two-pass streaming sign over `(ctx, feed)` with fresh hedged randomness from `randomness`.
+        /// Two-pass streaming sign over `(ctx, feed)` using caller-owned `workspace` and fresh
+        /// hedged randomness from `randomness`.
         ///
         /// Panics if `ctx.len() > MAX_CTX_LEN` (`255`).
         pub fn sign_with<E>(
             &self,
+            workspace: &mut SigningWorkspace,
             randomness: &Randomness,
             ctx: &[u8],
             feed: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
@@ -311,24 +333,22 @@ mod host {
             let opt_rand = randomness.draw();
             let prep = prepare_sign_stream(&self.sk, &self.vk, &opt_rand, ctx, feed)?;
             randomness.mix_entropy(&prep.d_msg);
-            Ok(self.assemble_and_verify(&prep.r, &prep.x))
+            Ok(self.assemble_and_verify(workspace, &prep.r, &prep.x))
         }
 
         /// Crate-local deterministic KAT signing helper with explicit `opt_rand` (never exposed publicly).
         #[cfg(test)]
-        pub(crate) fn sign_deterministic_kat(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Signature {
+        pub(crate) fn sign_deterministic_kat(&self, workspace: &mut SigningWorkspace, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Signature {
             let prep = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
-            self.assemble_and_verify(&prep.r, &prep.x)
+            self.assemble_and_verify(workspace, &prep.r, &prep.x)
         }
 
-        fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32]) -> Signature {
+        fn assemble_and_verify(&self, sc: &mut SigningWorkspace, r: &[u8; SALT_LEN], x: &[u8; 32]) -> Signature {
             let mut out: Box<[u8; VOLATILE_SIG_LEN]> = vec![0u8; VOLATILE_SIG_LEN].into_boxed_slice().try_into().expect("fixed length");
-            HostScratch::with(|sc| {
-                assemble_and_verify_sig(&self.sk, &self.vk, r, x, &mut out, |fors_idx, j, body| {
-                    let (fors_out, ht_out) = body.split_at_mut(FORS_SECTION_LEN);
-                    let fors_root = fors_sign_host(sc, &self.sk, j, fors_idx, fors_out);
-                    sign_hypertree_host(sc, &self.sk, &self.top_cache, j, fors_root, ht_out);
-                });
+            assemble_and_verify_sig(&self.sk, &self.vk, r, x, &mut out, |fors_idx, j, body| {
+                let (fors_out, ht_out) = body.split_at_mut(FORS_SECTION_LEN);
+                let fors_root = fors_sign_host(sc, &self.sk, j, fors_idx, fors_out);
+                sign_hypertree_host(sc, &self.sk, &self.top_cache, j, fors_root, ht_out);
             });
             Signature(out)
         }
@@ -340,7 +360,7 @@ pub use host::{Signature, SigningKey};
 
 #[cfg(all(test, feature = "std"))]
 mod kat_tests {
-    use super::{Signature, SigningKey, VOLATILE_SIG_LEN, VerifyingKey};
+    use super::{Signature, SigningKey, SigningWorkspace, VOLATILE_SIG_LEN, VerifyingKey, initialize};
 
     fn from_hex(s: &str) -> Vec<u8> {
         assert_eq!(s.len() % 2, 0);
@@ -365,12 +385,14 @@ mod kat_tests {
         let vk_b32 = field("vk_b32");
         let want_sig = from_hex(&field("sig"));
 
+        initialize();
         let sk = SigningKey::from_seed(&seed);
+        let mut ws = SigningWorkspace::new();
         let vk = VerifyingKey::from_bytes(vk_bytes);
         assert_eq!(sk.verifying_key(), vk);
         assert_eq!(sk.verifying_key().to_string(), vk_b32);
 
-        let sig = sk.sign_deterministic_kat(&opt_rand, &ctx, &msg);
+        let sig = sk.sign_deterministic_kat(&mut ws, &opt_rand, &ctx, &msg);
         assert_eq!(sig.as_bytes().len(), VOLATILE_SIG_LEN);
         assert_eq!(sig.as_ref(), sig.as_bytes().as_slice());
         assert_eq!(Signature::try_from(sig.as_bytes().as_slice()).unwrap(), sig);
